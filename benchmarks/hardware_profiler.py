@@ -23,9 +23,26 @@ from engrax import (
 )
 
 
-def latency(fn, args: tuple, repeats: int) -> float:
+def available_devices() -> list[jax.Device]:
+    """One local representative per backend and hardware model."""
+    devices = {}
+    for backend in (None, "cpu", "gpu", "tpu"):
+        try:
+            local = jax.local_devices(backend=backend)
+        except (RuntimeError, ValueError):
+            continue
+        for device in local:
+            devices.setdefault((device.platform, device.device_kind), device)
+    return list(devices.values())
+
+
+def latency(fn, args: tuple, repeats: int, device: jax.Device) -> float:
     """Median synchronized dispatch time in milliseconds."""
-    for _ in range(3):
+    result = jax.block_until_ready(fn(*args))
+    if any(x.devices() != {device} for x in jax.tree_util.tree_leaves(result)):
+        raise RuntimeError(f"{fn.__name__} outputs were not on {device}")
+    del result
+    for _ in range(2):
         jax.block_until_ready(fn(*args))
     samples = []
     for _ in range(repeats):
@@ -41,8 +58,9 @@ def profile(
     repeats: int,
     export: bool,
     key_format: str = "int8",
+    export_folder: str = "stablehlo",
 ) -> Path:
-    device = jax.devices()[0]
+    device = jax.device_put(0).device
     name = device.device_kind
     if device.platform == "cpu":
         name += f" {platform.machine()}"
@@ -77,14 +95,14 @@ def profile(
         )
         for k in ks:
             args = (q, local, local, layer, k)
-            search = latency(retrieve_topk, (q, layer, k), repeats)
-            step = latency(extended_gqa_attention, args, repeats)
+            search = latency(retrieve_topk, (q, layer, k), repeats, device)
+            step = latency(extended_gqa_attention, args, repeats, device)
             if export:
                 ir = extended_gqa_attention.lower(*args).compiler_ir(
                     dialect="stablehlo"
                 )
                 output_path(
-                    "stablehlo", f"attention{suffix}_{capacity}_{k}.mlir"
+                    export_folder, f"attention{suffix}_{capacity}_{k}.mlir"
                 ).write_text(str(ir))
             peak = (device.memory_stats() or {}).get("peak_bytes_in_use")
             metric = "allocator"
@@ -124,6 +142,12 @@ def profile(
         json.dumps(
             {
                 "device": name,
+                "device_id": device.id,
+                "output_device": str(device),
+                "verified_outputs": ["retrieve_topk", "extended_gqa_attention"],
+                "local_devices": [
+                    str(d) for d in jax.local_devices(backend=device.platform)
+                ],
                 "key_format": key_format,
                 "platform": device.platform,
                 "jax": jax.__version__,

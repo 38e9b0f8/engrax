@@ -13,8 +13,8 @@ requires-python = ">=3.10"
 dependencies = ["jax>=0.4.36", "jaxlib>=0.4.36", "chex", "einops"]
 
 [project.optional-dependencies]
-bench = ["tabulate", "safetensors", "huggingface-hub"]
-dev = ["pytest", "flax", "transformers", "safetensors", "huggingface-hub", "tabulate", "ruff", "build"]
+bench = ["plotly>=5.20", "tokenizers>=0.20,<1", "tabulate", "safetensors", "huggingface-hub"]
+dev = ["plotly>=5.20", "pytest", "flax", "transformers", "safetensors", "huggingface-hub", "tabulate", "ruff", "build"]
 
 [project.urls]
 Repository = "https://github.com/38e9b0f8/engrax"

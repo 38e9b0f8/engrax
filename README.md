@@ -89,3 +89,15 @@ The Docker script builds the package on Debian 12 and Ubuntu 24.04, then runs te
 ## License
 
 [Apache License 2.0](LICENSE)
+
+## Colab and pretrained inference
+
+Choose a runtime and run all cells. The notebook tests one device per available JAX hardware type and checks the device of synchronized warmup outputs for both JIT calls. Each backend has a separate folder in the ZIP, with an offline Plotly chart and a JSON summary. Upload previous ZIPs or summary files in the last cell to compare different Colab sessions.
+
+By default the notebook downloads the public SmolLM2-135M checkpoint. SmolLM2-360M is optional. The JAX runner processes a document and a prompt separately, then compares next-token predictions with an empty bank and document memory at every layer. It records the checkpoint revision, device and target probabilities. A single example tests inference and does not establish a quality gain. Synthetic projection probes are opt-in.
+
+Run the same check locally after installing the benchmark extras.
+
+```sh
+python -c 'from benchmarks.pretrained import evaluate_checkpoint; print(evaluate_checkpoint())'
+```
