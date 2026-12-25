@@ -4,7 +4,7 @@
 
 Search a fixed external KV cache from JAX decoder attention. One bank can serve every example in a batch. The library operates between projection and output mixing. The host decoder owns tokenization, normalization, gating, MoE routing and generation.
 
-**Experimental alpha · 0.1.0a1** — CPU tests passed on macOS, Debian and Ubuntu (ARM64). Model profiles have synthetic projection coverage. Full pretrained decoders and accelerator backends still need validation. See the [validation report](validation/README.md), [release notes](.github/CHANGELOG.md) and [contributing guide](.github/CONTRIBUTING.md).
+**Experimental alpha · 0.1.0a1** — CPU tests passed on macOS, Debian and Ubuntu (ARM64). Model profiles have synthetic projection coverage. Pretrained tests cover SmolLM2. Verify each checkpoint and backend independently. See the [validation report](validation/README.md), [release notes](.github/CHANGELOG.md) and [contributing guide](.github/CONTRIBUTING.md).
 
 ## Quickstart
 
@@ -30,17 +30,17 @@ out, ids = eg.extended_gqa_attention(
 assert out.shape == (1, 8, 1, 128) and ids.shape == (1, 8, 1, 8)
 ```
 
-Store **prior-only**, pre-RoPE projections as [layers, KV heads, tokens, width]. Keep a separate bank for each KV shape and access boundary. Appends return a new PyTree. Maintain any document IDs alongside physical slots, starting at the old write pointer and wrapping modulo capacity. Overwrites invalidate old citations. For large updates consider donating the old bank through an outer JIT when it is no longer needed.
+Store **prior-only**, pre-RoPE projections as [layers, KV heads, tokens, width]. Keep a separate bank for each KV shape and access boundary. Appends return a new PyTree. Pass integer `document_ids` and `positions` to `append_memories`. The defaults are document 0 and a monotonic token position. Resolve nonnegative retrieval indices against the same bank snapshot. Overwrites invalidate old citations. For large updates consider donating the old bank through an outer JIT when it is no longer needed.
 
 Pass unrotated Q, K, V as [batch, heads, time, width]. Query heads form contiguous groups per KV head. Local queries align with the final T local keys. A boolean local mask broadcastable to [B,H,T,N] further restricts causal attention. Empty rows return zero. The caller must exclude future tokens from external storage. IDs are per-head retrieval candidates, with -1 for rejected hits. They cannot establish causal influence on generated text.
 
 ## Computation
 
-For each unit key u, store s = max(abs(u))/127 in BF16 and round(u/s) in INT8. Zero vectors map to zero. Search scores are normalized query dot products with the codes, multiplied by s. Search scans all slots and selects exact top-k **over quantized directions**. Scores can differ slightly from unquantized cosine. Only selected vectors are reconstructed. Values retain BF16 precision. At width 128 this saves about 49% of key bytes and 25% of combined KV bytes.
+For each unit key u, store s = max(abs(u))/127 in BF16 and round(u/s) in INT8. Zero vectors map to zero. Search scores are normalized query dot products with the codes, multiplied by s. Search scans all slots and selects exact top-k **over quantized directions**. Scores can differ slightly from unquantized cosine. INT8 restores only selected keys. FP4 decodes a tile at a time. Each stored vector has a separate BF16 norm.
 
-`retrieve_topk` returns named fields keys, values, scores and indices. The default threshold is 0.25. Attention uses normalized memory keys and caller-supplied local keys. It concatenates scaled memory and local logits, optionally applies c tanh(logit/c) for positive c, masks invalid entries, and applies one FP32 softmax. Separate BF16 value contractions avoid tiling the local context. Expanded MLA can set `value_dim` independently. Latent projection and decompression stay in the decoder.
+`retrieve_topk` returns named fields keys, values, scores and indices. The default threshold is 0.25. Retrieval returns directions by default. Attention restores original magnitudes before rotating selected keys. It concatenates scaled memory and local logits, optionally applies c tanh(logit/c) for positive c, masks invalid entries, and applies one FP32 softmax. Separate BF16 value contractions avoid tiling the local context. Expanded MLA can set `value_dim` independently. Latent projection and decompression stay in the decoder.
 
-`engrax.rope.Rope` places memory at -k through -1 and local tokens at 0 through N-1. Use None for NoPE. Partial, proportional, adjacent-pair and linearly scaled rotations are available. For scaled FP8 input, apply key scales before normalization and pass broadcastable `value_scale` to append. `engrax.bank.fp8_layer` provides a read-only E4M3 alternative. Both searches use FP32 dot products. Hardware-native low-precision instructions are backend dependent.
+`engrax.rope.Rope` uses stored token positions relative to `local_start`, which defaults to one past the latest valid position. Supply a common position timeline across documents. Explicitly setting the start excludes later records before retrieval. Use None for NoPE. Partial, proportional, adjacent-pair and linearly scaled rotations are available. For scaled FP8 input, apply key scales before normalization and pass broadcastable `value_scale` to append. `engrax.bank.fp8_layer` provides a read-only E4M3 alternative. Both searches use FP32 dot products. Hardware-native low-precision instructions are backend dependent.
 
 ## 2026 attention compatibility
 
@@ -74,9 +74,9 @@ JAX lowers the fixed shapes to StableHLO via XLA. Changing capacity, top-k, sequ
 
 ## Packed FP4 keys
 
-Use `eg.create_memory_bank(1, 2, 4096, 128, key_format="fp4")` for the same append, retrieval and attention APIs. INT8 remains the default. FP4 requires an even key width. The legacy `keys_int8` field holds packed uint8 bytes in FP4 mode. Each byte stores two signed E2M1 numbers, with the even channel in the low nibble. Blocks of 32 channels share a BF16 max-absolute scale divided by six. The last block may be short. Values stay BF16.
+Use `eg.create_memory_bank(1, 2, 4096, 128, key_format="fp4")` for the same append, retrieval and attention APIs. INT8 remains the default. FP4 requires an even key width. The legacy `keys_int8` field holds packed uint8 bytes in FP4 mode. Each byte stores two signed E2M1 numbers, with the even channel in the low nibble. Blocks of 32 channels share a BF16 max-absolute scale divided by six. The last block may be short. Values default to BF16.
 
-At width 128, one key costs 72 bytes including scales, versus 130 bytes for INT8 or 256 for BF16. Combined key and value storage falls from 386 to 328 bytes per head and slot. Retrieval decodes tiles to FP32 using JAX operations. The 8 MiB tile target bounds decoded key data, excluding compiler temporaries and scores. This portable layout makes no assumption about native FP4 instructions or vendor checkpoint formats. Check recall and latency before enabling it.
+At width 128, including scales and norms, one FP4 key costs 74 bytes and an INT8 key costs 132 bytes. Positions, document IDs and validity add nine bytes shared across heads and layers per slot. Retrieval decodes tiles to FP32 using JAX operations. The 8 MiB tile target bounds decoded key data, excluding compiler temporaries and scores. This portable layout makes no assumption about native FP4 instructions or vendor checkpoint formats. Check recall and latency before enabling it.
 
 ```sh
 python -m benchmarks.hardware_profiler --format fp4 --export-stablehlo
@@ -86,6 +86,38 @@ python -m benchmarks.model_matrix_eval --format fp4
 
 The Docker script builds the package on Debian 12 and Ubuntu 24.04, then runs tests and an FP4 lowering and timing probe with networking disabled. Both images use the Docker host's Linux CPU architecture. They share a kernel. Run the same tests natively for other kernels and on accelerator hosts for device coverage.
 
+## Memory controls
+
+```python
+import engrax as eg
+
+bank = eg.create_memory_bank(
+    1, 2, 4096, 128, key_format="fp4", value_format="int8", retain_originals=True
+)
+```
+
+- Use `key_format="bf16"` for raw BF16 keys. The optional `auto` policy chooses BF16 on TPU, FP4 on GPU with even widths and INT8 otherwise. This static heuristic favors GPU storage savings. Explicit INT8 remains the default. INT8 values use a separate symmetric scale per vector.
+- `tile_size` bounds the scan. Each tile merges into a fixed-size top-k. For mixed precision, set `candidate_k=32` with `top_k=8` on a bank created with `retain_originals=True`. This reranks 32 candidates by FP32 cosine on a **second full BF16 key copy**. The profiler includes those bytes. Reranking cannot recover omitted candidates.
+- `memory_gate` multiplies external probability mass before normalization. Zero excludes all hits, one applies the ordinary joint softmax. Supply a scalar, or an array broadcastable to [B,H,T,1]. `active_layers` is a boolean vector indexed by `layer_index`. Skip whole blocks in the host decoder to avoid inactive search compute.
+- For multiple local devices, call `shards = eg.shard_layer(bank.layer(0), devices)` once and `search = eg.make_sharded_search(devices, 8)`. Then `search(q, shards, 0.25)` returns a replicated retrieval with a leading device axis and global physical slot IDs. Capacity must divide evenly. Reranking budgets apply per shard. This partitions search, not the decoder weights or training.
+
+## Paired checkpoint study
+
+```sh
+python -m benchmarks.pretrained --count 200 --batch-size 8 --dataset workplace
+python -m benchmarks.pretrained --count 200 --batch-size 8 --dataset controlled --scope all
+python -m benchmarks.pretrained --count 200 --batch-size 8 --dataset workplace --scope all --gate 1 --threshold -2
+python -m benchmarks.hardware_profiler --format fp4 --value-format int8 --rerank
+```
+
+The notebook defaults to eight cases and the last quarter of layers at gate 0.1. Use the same seed and model revision for paired comparisons. The runner checks disabled-memory logits against a separate dense causal attention implementation sharing projections, RoPE and the rest of the decoder. It reports maximum absolute logit error on the original prompt. This is an internal reference, not independent verification against a vendor runtime.
+
+Each case has one target token. The controlled set varies record order, entity and answer. Workplace cases paraphrase fictional emails and handovers. The study measures exact next-token accuracy, mean target probability, target-token perplexity (exponential of mean negative log probability), and synchronized forward latency per example excluding bank construction, tokenization and warmup. Retrieval recall is the fraction of final-query head/layer pairs selecting the answer token at least once among four candidates. It is not document-level recall.
+
+The prompt and full-prefix controls use the whole record. `full_prefix` and `prefix_top4` use BF16 at every layer, gate one and no similarity cutoff. The latter keeps four keys. The other sparse conditions use the chosen layer range and gate, threshold 0.25 by default, k=4 and BF16 values. Irrelevant and contradictory controls use INT8 keys. The value and rerank toggles apply to the profiler and single-prompt probe only.
+
+Reports include a UTC timestamp, optional self-reported runtime label, visible device inventory, package versions, observed placement and stage errors. No accelerator selection is required. TPU hints alone do not prove TPU execution.
+
 ## License
 
 [Apache License 2.0](LICENSE)
@@ -94,7 +126,7 @@ The Docker script builds the package on Debian 12 and Ubuntu 24.04, then runs te
 
 Choose a runtime and run all cells. The notebook tests one device per available JAX hardware type and checks the device of synchronized warmup outputs for both JIT calls. Each backend has a separate folder in the ZIP, with an offline Plotly chart and a JSON summary. Upload previous ZIPs or summary files in the last cell to compare different Colab sessions.
 
-By default the notebook downloads the public SmolLM2-135M checkpoint. SmolLM2-360M is optional. The JAX runner processes a document and a prompt separately, then compares next-token predictions with an empty bank and document memory at every layer. It records the checkpoint revision, device and target probabilities. A single example tests inference and does not establish a quality gain. Synthetic projection probes are opt-in.
+By default the notebook downloads the public SmolLM2-135M checkpoint. SmolLM2-360M and 1.7B are optional. The JAX runner processes a document and a prompt separately, then compares next-token predictions with memory disabled and enabled on selected layers. It records the checkpoint revision, device and target probabilities. A single example tests inference and does not establish a quality gain. Synthetic projection probes are opt-in.
 
 Run the same check locally after installing the benchmark extras.
 

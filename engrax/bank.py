@@ -15,6 +15,11 @@ class BankLayer(NamedTuple):
     key_scales: Array
     values: Array
     valid_mask: Array
+    norms: Array | None = None
+    positions: Array | None = None
+    document_ids: Array | None = None
+    value_scales: Array | None = None
+    originals: Array | None = None
 
 
 @chex.dataclass(frozen=True)
@@ -26,6 +31,12 @@ class MemoryBank:
     values: Array
     valid_mask: Array
     write_ptr: Array
+    norms: Array
+    positions: Array
+    document_ids: Array
+    value_scales: Array | None
+    originals: Array | None
+    tokens_seen: Array
 
     def layer(self, index: int) -> BankLayer:
         """Select a static layer for attention."""
@@ -36,7 +47,21 @@ class MemoryBank:
             self.key_scales[index],
             self.values[index],
             self.valid_mask,
+            self.norms[index],
+            self.positions,
+            self.document_ids,
+            None if self.value_scales is None else self.value_scales[index],
+            None if self.originals is None else self.originals[index],
         )
+
+
+def select_precision(platform: str, head_dim: int) -> str:
+    """Conservative host-side policy for auto mode. Explicit formats override it."""
+    if platform == "tpu":
+        return "bf16"
+    if platform == "gpu" and head_dim % 2 == 0:
+        return "fp4"
+    return "int8"
 
 
 def create_memory_bank(
@@ -47,14 +72,22 @@ def create_memory_bank(
     *,
     value_dim: int | None = None,
     key_format: str = "int8",
+    value_format: str = "bf16",
+    retain_originals: bool = False,
 ) -> MemoryBank:
     """Allocate empty storage. Expanded MLA can use a separate value width."""
     shape = (num_layers, num_kv_heads, max_capacity)
     width = head_dim if value_dim is None else value_dim
     if min(*shape, head_dim, width) < 1:
         raise ValueError("bank dimensions must be positive")
-    if key_format not in ("int8", "fp4"):
-        raise ValueError("key_format must be int8 or fp4")
+    if key_format == "auto":
+        key_format = select_precision(
+            (jax.default_device.value or jax.local_devices()[0]).platform, head_dim
+        )
+    if value_format not in ("int8", "bf16"):
+        raise ValueError("value_format must be int8 or bf16")
+    if key_format not in ("int8", "fp4", "bf16"):
+        raise ValueError("key_format must be auto, bf16, int8 or fp4")
     packed = key_format == "fp4"
     if packed and head_dim % 2:
         raise ValueError("FP4 requires an even key width")
@@ -62,10 +95,22 @@ def create_memory_bank(
     return MemoryBank(
         keys_int8=jnp.zeros(
             (*shape, head_dim // 2 if packed else head_dim),
-            jnp.uint8 if packed else jnp.int8,
+            {"fp4": jnp.uint8, "int8": jnp.int8, "bf16": jnp.bfloat16}[key_format],
         ),
         key_scales=jnp.zeros((*shape, groups), jnp.bfloat16),
-        values=jnp.zeros((*shape, width), jnp.bfloat16),
+        values=jnp.zeros(
+            (*shape, width), jnp.bfloat16 if value_format == "bf16" else jnp.int8
+        ),
+        value_scales=jnp.zeros((*shape, 1), jnp.bfloat16)
+        if value_format == "int8"
+        else None,
+        norms=jnp.zeros((*shape, 1), jnp.bfloat16),
+        originals=jnp.zeros((*shape, head_dim), jnp.bfloat16)
+        if retain_originals
+        else None,
+        positions=jnp.zeros(max_capacity, jnp.int32),
+        document_ids=jnp.full(max_capacity, -1, jnp.int32),
+        tokens_seen=jnp.int32(0),
         valid_mask=jnp.zeros(max_capacity, bool),
         write_ptr=jnp.int32(0),
     )
@@ -83,6 +128,8 @@ def append_memories(
     new_values: Array,
     *,
     value_scale: Array | None = None,
+    positions: Array | None = None,
+    document_ids: Array | None = None,
 ) -> MemoryBank:
     """Append [layers, KV heads, tokens, width] pre-RoPE projections."""
     if new_keys.ndim != 4:
@@ -98,9 +145,22 @@ def append_memories(
     capacity = bank.valid_mask.size
     start = max(0, n - capacity)
     slots = (bank.write_ptr + jnp.arange(start, n, dtype=jnp.int32)) % capacity
-    keys = normalize(new_keys[:, :, start:])
+    raw = new_keys[:, :, start:].astype(jnp.float32)
+    norms = jnp.linalg.norm(raw, axis=-1, keepdims=True)
+    keys = normalize(raw)
+    pos = (
+        bank.tokens_seen + jnp.arange(n, dtype=jnp.int32)
+        if positions is None
+        else jnp.broadcast_to(jnp.asarray(positions, jnp.int32), (n,))
+    )
+    docs = jnp.broadcast_to(
+        jnp.asarray(0 if document_ids is None else document_ids, jnp.int32), (n,)
+    )
     if packed:
         codes, scale = fp4.pack(keys)
+    elif bank.keys_int8.dtype == jnp.bfloat16:
+        codes = raw
+        scale = jnp.where(norms > 0, 1 / jnp.maximum(norms, 1e-30), 0)
     else:
         scale = jnp.max(jnp.abs(keys), -1, keepdims=True) / 127
         codes = jnp.rint(keys / jnp.where(scale > 0, scale, 1)).astype(jnp.int8)
@@ -114,7 +174,19 @@ def append_memories(
             values.astype(jnp.float32)
             * jnp.broadcast_to(value_scale, new_values.shape)[:, :, start:]
         )
+    vs = bank.value_scales
+    if vs is not None:
+        values = values.astype(jnp.float32)
+        factor = jnp.max(jnp.abs(values), -1, keepdims=True) / 127
+        values = jnp.rint(values / jnp.where(factor > 0, factor, 1))
+        vs = write(vs, factor)
     return MemoryBank(
+        norms=write(bank.norms, norms),
+        value_scales=vs,
+        positions=bank.positions.at[slots].set(pos[start:]),
+        document_ids=bank.document_ids.at[slots].set(docs[start:]),
+        originals=None if bank.originals is None else write(bank.originals, raw),
+        tokens_seen=bank.tokens_seen + n,
         keys_int8=write(bank.keys_int8, codes),
         key_scales=write(bank.key_scales, scale),
         values=write(bank.values, values),
@@ -135,5 +207,11 @@ def fp8_layer(keys: Array, values: Array, valid_mask: Array) -> BankLayer:
     scale = jnp.max(jnp.abs(directions), -1, keepdims=True) / 448.0
     codes = (directions / jnp.where(scale > 0, scale, 1)).astype(jnp.float8_e4m3fn)
     return BankLayer(
-        codes, scale.astype(jnp.bfloat16), values.astype(jnp.bfloat16), valid_mask
+        codes,
+        scale.astype(jnp.bfloat16),
+        values.astype(jnp.bfloat16),
+        valid_mask,
+        jnp.linalg.norm(keys.astype(jnp.float32), axis=-1, keepdims=True).astype(
+            jnp.bfloat16
+        ),
     )

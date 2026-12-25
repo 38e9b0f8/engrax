@@ -95,7 +95,8 @@ def compare_runs(runs: list[dict], k: int = 32) -> go.Figure:
         )
         if rows:
             fig.add_scatter(
-                name=f"{run['device']} · {run['key_format'].upper()}",
+                name=f"{run['device']} · {run['key_format'].upper()}/{run.get('value_format', 'bf16').upper()}"
+                + (" reranked" if run.get("rerank") else ""),
                 x=[r["capacity"] for r in rows],
                 y=[r["attention_ms"] for r in rows],
                 mode="lines+markers",
@@ -115,4 +116,48 @@ def compare_runs(runs: list[dict], k: int = 32) -> go.Figure:
         tickformat=",d",
     )
     fig.update_yaxes(title="Median latency (ms)", type="log")
+    return fig
+
+
+def quality_chart(result: dict) -> go.Figure:
+    """Compare paired outcomes without mixing accuracy and latency scales."""
+    study = result["evaluation"]
+    rows = study["summary"]
+    fig = make_subplots(
+        rows=1,
+        cols=2,
+        shared_yaxes=True,
+        horizontal_spacing=0.06,
+        subplot_titles=("Exact next token", "Mean target probability"),
+    )
+    colors = [
+        "#6354CA"
+        if key in ("in_prompt", "full_prefix")
+        else "#047A77"
+        if key in ("int8", "bf16", "fp4")
+        else "#738398"
+        for key in rows
+    ]
+    for col, field in enumerate(("exact_match", "target_probability"), 1):
+        fig.add_bar(
+            y=[k.replace("_", " ") for k in rows],
+            x=[r[field] for r in rows.values()],
+            texttemplate="%{x:.2%}",
+            textposition="outside",
+            cliponaxis=False,
+            orientation="h",
+            marker_color=colors,
+            showlegend=False,
+            hovertemplate="%{y} · %{x:.3%}<extra></extra>",
+            row=1,
+            col=col,
+        )
+    fig.update_xaxes(tickformat=".0%", rangemode="tozero")
+    fig.update_yaxes(autorange="reversed")
+    fig.update_layout(
+        template="plotly_white",
+        height=475,
+        margin={"t": 105, "l": 115, "r": 75, "b": 45},
+        title=f"{result['model']} · {study['dataset']} · {study['count']} cases<br><sup>{result['output_device']} · {len(result['memory_layers'])} sparse layers · gate {result['gate']} · threshold {result.get('threshold', 0.25)}</sup>",
+    )
     return fig

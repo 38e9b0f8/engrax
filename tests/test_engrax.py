@@ -130,7 +130,7 @@ def test_grouped_reference():
     ]
     b = append_memories(create_memory_bank(1, 2, 5, 8), k[:1], v[:1])
     layer = b.layer(0)
-    r = retrieve_topk(q, layer, 3, -2.0)
+    r = retrieve_topk(q, layer, 3, -2.0, restore_norms=True)
     result = extended_gqa_attention(
         q, k, v, layer, 3, sim_threshold=-2.0, logit_softcap=1.5
     )

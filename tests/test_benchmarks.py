@@ -43,3 +43,72 @@ def test_suite_keeps_timings_when_checkpoint_fails(tmp_path, monkeypatch):
         assert json.loads(archive.read("summary.json"))["runs"] == reports
         assert f"{device.platform}-{device.id}/latency.html" in archive.namelist()
     assert len(compare_runs(reports, 4).data) == 1
+
+
+def test_seeded_studies():
+    from benchmarks.cases import generate_cases, workplace_cases
+
+    for generate in (generate_cases, workplace_cases):
+        cases = generate(200)
+        assert generate(200) == cases
+        assert generate(200, 123) != cases
+        for c in cases:
+            assert c.document[c.answer_offset :].startswith(c.target)
+            assert c.target not in c.conflicting
+            assert c.target not in c.irrelevant
+
+
+def test_multilayer_reference():
+    """Offline miniature checkpoint tests the end-to-end logits, padding and cache."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    from benchmarks.decoder import Decoder
+
+    cfg = {
+        "hidden_size": 8,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "num_hidden_layers": 2,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000,
+    }
+
+    def tensor(seed, n):
+        return (jax.random.normal(jax.random.key(seed), (n, 8)) * 0.2).astype(
+            jnp.bfloat16
+        )
+
+    weights = {
+        "model.embed_tokens.weight": tensor(0, 64),
+        "model.norm.weight": jnp.ones(8, jnp.bfloat16),
+    }
+    for layer in range(2):
+        prefix = f"model.layers.{layer}."
+        for name in ("input_layernorm", "post_attention_layernorm"):
+            weights[prefix + name + ".weight"] = weights["model.norm.weight"]
+        for i, p in enumerate(
+            (
+                "self_attn.q",
+                "self_attn.k",
+                "self_attn.v",
+                "self_attn.o",
+                "mlp.up",
+                "mlp.gate",
+                "mlp.down",
+            )
+        ):
+            weights[prefix + p + "_proj.weight"] = tensor(
+                1 + i + layer * 10, 4 if i in (1, 2) else 8
+            )
+    model = Decoder(cfg, weights)
+    doc = (jnp.array([[1, 2, 3, 4], [5, 6, 0, 0]]), jnp.array([4, 2]))
+    prompt = (jnp.array([[7, 8], [9, 10]]), jnp.array([2, 2]))
+    full = (jnp.array([[1, 2, 3, 4, 7, 8], [5, 6, 9, 10, 0, 0]]), jnp.array([6, 4]))
+    banks = model.prepare(doc, 0, "bf16")
+    for gate, reference in [(0.0, prompt), (1.0, full)]:
+        expected = model.forward(reference)[0]
+        actual = model.forward(prompt, banks, gate=gate, threshold=-2.0)[0]
+        np.testing.assert_allclose(
+            actual.astype(float), expected.astype(float), atol=0.04
+        )
