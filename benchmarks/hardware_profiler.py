@@ -14,6 +14,7 @@ import jax
 from jax import random
 from tabulate import tabulate
 
+from benchmarks.outputs import output_path
 from engrax import (
     append_memories,
     create_memory_bank,
@@ -82,7 +83,9 @@ def profile(
                 ir = extended_gqa_attention.lower(*args).compiler_ir(
                     dialect="stablehlo"
                 )
-                Path(f"attention{suffix}_{capacity}_{k}.mlir").write_text(str(ir))
+                output_path(
+                    "stablehlo", f"attention{suffix}_{capacity}_{k}.mlir"
+                ).write_text(str(ir))
             peak = (device.memory_stats() or {}).get("peak_bytes_in_use")
             metric = "allocator"
             if device.platform == "cpu" and sys.platform in ("darwin", "linux"):
@@ -114,7 +117,9 @@ def profile(
             rows, headers="keys", tablefmt="github", floatfmt=".3f", missingval="n/a"
         )
     )
-    path = Path("results_" + re.sub(r"\W+", "_", name) + suffix + ".json")
+    path = output_path(
+        "benchmarks", "results_" + re.sub(r"\W+", "_", name) + suffix + ".json"
+    )
     path.write_text(
         json.dumps(
             {

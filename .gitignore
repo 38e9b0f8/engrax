@@ -8,3 +8,7 @@ build/
 results_*.json
 *.mlir
 *.safetensors
+/artifacts/
+/checkpoints/
+.DS_Store
+.ipynb_checkpoints/

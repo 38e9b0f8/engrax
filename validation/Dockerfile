@@ -5,7 +5,7 @@ RUN if ! command -v python3 >/dev/null; then apt-get update && apt-get install -
 RUN python3 -m venv /env
 ENV PATH="/env/bin:${PATH}" JAX_PLATFORMS=cpu
 RUN pip install --no-cache-dir pytest jax jaxlib chex einops safetensors tabulate huggingface-hub hatchling
-COPY pyproject.toml README.md ./
+COPY pyproject.toml LICENSE README.md ./
 COPY engrax engrax
 RUN pip install --no-build-isolation '.[bench]' && pip check
 WORKDIR /check

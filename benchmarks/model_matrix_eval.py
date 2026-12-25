@@ -9,6 +9,7 @@ import jax.numpy as jnp
 from jax import Array, random
 from tabulate import tabulate
 
+from benchmarks.outputs import output_path
 from engrax import (
     ModelAdapter,
     append_memories,
@@ -127,8 +128,9 @@ def run(
 ) -> list[dict]:
     rows = [evaluate(name, root, k, key_format) for name in models]
     print(tabulate(rows, headers="keys", tablefmt="github"))
-    Path(
-        "results_models.json" if key_format == "int8" else "results_models_fp4.json"
+    output_path(
+        "benchmarks",
+        "results_models.json" if key_format == "int8" else "results_models_fp4.json",
     ).write_text(json.dumps(rows, indent=2))
     return rows
 
