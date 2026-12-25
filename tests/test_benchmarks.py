@@ -102,6 +102,17 @@ def test_multilayer_reference():
                 1 + i + layer * 10, 4 if i in (1, 2) else 8
             )
     model = Decoder(cfg, weights)
+    compressed = Decoder(
+        cfg, weights, weight_format="int8", shards=min(2, len(jax.local_devices()))
+    )
+    assert compressed.weights["qkv"].dtype == jnp.int8
+    assert len(compressed.weights["qkv"].devices()) == len(compressed.devices)
+    assert compressed.weights["qkv"].addressable_shards[0].data.shape[1] == 16 // len(
+        compressed.devices
+    )
+    inputs = jnp.array([[1, 2, 3, 4]])
+    approx = compressed.begin(inputs, 2)[2]
+    np.testing.assert_allclose(approx, model.begin(inputs, 2)[2], atol=0.08)
     doc = (jnp.array([[1, 2, 3, 4], [5, 6, 0, 0]]), jnp.array([4, 2]))
     prompt = (jnp.array([[7, 8], [9, 10]]), jnp.array([2, 2]))
     full = (jnp.array([[1, 2, 3, 4, 7, 8], [5, 6, 9, 10, 0, 0]]), jnp.array([6, 4]))

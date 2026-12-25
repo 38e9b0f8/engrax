@@ -9,6 +9,8 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 from huggingface_hub import snapshot_download
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 from safetensors import safe_open
 from tokenizers import Tokenizer
 
@@ -52,19 +54,55 @@ def _write_layer(buffer, layer, index):
     return jax.lax.dynamic_update_slice_in_dim(buffer, layer[None], index, axis=0)
 
 
-def _stream_layers(read, depth):
+@jax.jit
+def compress_projection(x):
+    scale = jnp.maximum(
+        jnp.max(jnp.abs(x.astype(jnp.float32)), axis=-1, keepdims=True) / 127, 1e-12
+    )
+    return jnp.rint(x / scale).clip(-127, 127).astype(jnp.int8), scale
+
+
+def projection(w, name):
+    x = w[name]
+    if x.dtype == jnp.int8:
+        return (x * w[name + "_scale"]).astype(jnp.bfloat16)
+    return x
+
+
+def _stream_layers(read, depth, mesh=None, split=False):
     """Reuse a single destination and bound outstanding transfers to one layer."""
     layer = read(0)
-    buffer = jnp.empty((depth, *layer.shape), dtype=layer.dtype, device=layer.device)
+    axis = "projection" if split else None
+
+    def allocate(x):
+        if mesh is None:
+            return jnp.empty((depth, *x.shape), dtype=x.dtype, device=x.device)
+        factor = mesh.size if split else 1
+        if x.shape[0] % factor:
+            raise ValueError(
+                "Projection output width must divide evenly across devices"
+            )
+        local = (depth, x.shape[0] // factor, *x.shape[1:])
+        layout = NamedSharding(mesh, P(None, axis))
+        parts = [jnp.empty(local, x.dtype, device=d) for d in mesh.devices.flat]
+        return jax.make_array_from_single_device_arrays(
+            (depth, *x.shape), layout, parts
+        )
+
+    buffer = jax.tree.map(allocate, layer)
     for i in range(depth):
         if i:
             layer = read(i)
-        buffer = _write_layer(buffer, layer, i).block_until_ready()
+        if mesh is not None:
+            layer = jax.device_put(layer, NamedSharding(mesh, P(axis)))
+        buffer = jax.block_until_ready(
+            jax.tree.map(lambda b, x, index=i: _write_layer(b, x, index), buffer, layer)
+        )
         del layer
     return buffer
 
 
-def load_model(model, offline=False):
+def load_model(model, offline=False, *, weight_format="bf16", shards=1):
     """Load only safetensors. Never execute downloaded Python code."""
     if model not in MODELS:
         raise ValueError(f"Choose one of {MODELS}")
@@ -88,24 +126,24 @@ def load_model(model, offline=False):
                 f"including 2 GiB reserve, available {available / 2**30:.1f} GiB."
             )
     with ExitStack() as stack:
-        shards = {}
+        tensors = {}
         for path in files:
             f = stack.enter_context(safe_open(str(path), framework="flax"))
-            shards.update(dict.fromkeys(f.keys(), f))
+            tensors.update(dict.fromkeys(f.keys(), f))
 
         class Weights:
             def __contains__(self, key):
-                return key in shards
+                return key in tensors
 
             def get(self, key, default):
-                if key not in shards:
+                if key not in tensors:
                     return default
                 return self[key]
 
             def __getitem__(self, key):
-                return jax.device_put(shards[key].get_tensor(key), device)
+                return jax.device_put(tensors[key].get_tensor(key), device)
 
-        decoder = Decoder(config, Weights())
+        decoder = Decoder(config, Weights(), weight_format=weight_format, shards=shards)
     decoder.tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
     decoder.revision = root.name
     return decoder
@@ -148,7 +186,7 @@ class Blocks:
     def project(self, x, w):
         z = norm(x, w["input_layernorm"], self.eps)
 
-        qkv = z @ w["qkv"].T
+        qkv = z @ projection(w, "qkv").T
         if "qkv_bias" in w:
             qkv += w["qkv_bias"]
 
@@ -161,11 +199,11 @@ class Blocks:
         return split(q, self.heads), split(k, self.kv), split(v, self.kv)
 
     def finish(self, x, w, y):
-        x = x + y.swapaxes(1, 2).reshape(x.shape) @ w["self_attn.o_proj"].T
+        x = x + y.swapaxes(1, 2).reshape(x.shape) @ projection(w, "self_attn.o_proj").T
         z = norm(x, w["post_attention_layernorm"], self.eps)
-        gate, up = jnp.split(z @ w["gate_up"].T, 2, -1)
+        gate, up = jnp.split(z @ projection(w, "gate_up").T, 2, -1)
         gated = jax.nn.silu(gate) * up
-        return x + gated @ w["mlp.down_proj"].T
+        return x + gated @ projection(w, "mlp.down_proj").T
 
     @partial(jax.jit, static_argnums=0)
     def local(self, x, w):
@@ -200,7 +238,22 @@ class Blocks:
 class Decoder:
     """Right-padded batches with independent per-example memory banks."""
 
-    def __init__(self, cfg, weights):
+    def __init__(self, cfg, weights, *, weight_format="bf16", shards=1):
+        if weight_format not in ("bf16", "int8"):
+            raise ValueError("unsupported weight format")
+        self.weight_format = weight_format
+        primary = jax.device_put(0).device
+        devices = [primary] + [
+            d
+            for d in jax.local_devices(backend=primary.platform)
+            if d != primary and d.device_kind == primary.device_kind
+        ]
+        if not 1 <= shards <= len(devices):
+            raise ValueError(
+                f"Requested {shards} shards, found {len(devices)} matching devices"
+            )
+        self.devices = tuple(devices[:shards])
+        mesh = Mesh(self.devices, ("projection",)) if shards > 1 else None
         self.heads = cfg["num_attention_heads"]
         self.kv = cfg["num_key_value_heads"]
         self.width = cfg["hidden_size"] // self.heads
@@ -210,15 +263,35 @@ class Decoder:
         self.embedding = weights["model.embed_tokens.weight"]
         self.final = weights["model.norm.weight"]
         self.output = weights.get("lm_head.weight", self.embedding)
+        if mesh is not None:
+            tied = self.output is self.embedding
+            replicated = NamedSharding(mesh, P())
+            self.embedding = jax.device_put(self.embedding, replicated)
+            self.final = jax.device_put(self.final, replicated)
+            self.output = (
+                self.embedding if tied else jax.device_put(self.output, replicated)
+            )
         self.max_context = cfg.get("max_position_embeddings", 8192)
         self.layers = range(cfg["num_hidden_layers"])
 
-        def stack(names, suffix="weight"):
+        self.weights = {}
+
+        def stack(key, names, suffix="weight"):
+            quantize = (
+                weight_format == "int8" and suffix == "weight" and "norm" not in key
+            )
+
             def read(i):
                 xs = [weights[f"model.layers.{i}.{name}.{suffix}"] for name in names]
-                return xs[0] if len(xs) == 1 else jnp.concatenate(xs, axis=0)
+                x = xs[0] if len(xs) == 1 else jnp.concatenate(xs, axis=0)
+                return compress_projection(x) if quantize else x
 
-            return _stream_layers(read, len(self.layers))
+            packed = _stream_layers(
+                read, len(self.layers), mesh, suffix == "weight" and "norm" not in key
+            )
+            if quantize:
+                packed, self.weights[key + "_scale"] = packed
+            self.weights[key] = packed
 
         names = (
             "input_layernorm",
@@ -227,15 +300,16 @@ class Decoder:
             "mlp.down_proj",
         )
         # Reserve the largest contiguous allocation before smaller projections.
-        self.weights = {"gate_up": stack(["mlp.gate_proj", "mlp.up_proj"])}
-        self.weights.update({name: stack([name]) for name in names})
+        stack("gate_up", ["mlp.gate_proj", "mlp.up_proj"])
+        for name in names:
+            stack(name, [name])
         qkv = ["self_attn." + p + "_proj" for p in "qkv"]
-        self.weights["qkv"] = stack(qkv)
+        stack("qkv", qkv)
         if (
             cfg.get("model_type") == "qwen2"
             or "model.layers.0.self_attn.q_proj.bias" in weights
         ):
-            self.weights["qkv_bias"] = stack(qkv, "bias")
+            stack("qkv_bias", qkv, "bias")
         self.params = (self.embedding, self.weights, self.final, self.output)
 
     def encode(self, text):

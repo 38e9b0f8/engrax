@@ -23,7 +23,9 @@ def measure(fn, repeats):
     """Warm once then return a synchronized median and the last result."""
     jax.block_until_ready(fn())
     samples = []
+    result = None
     for _ in range(repeats):
+        del result
         start = time.perf_counter()
         result = jax.block_until_ready(fn())
         samples.append(1000 * (time.perf_counter() - start))
@@ -64,6 +66,10 @@ def timing_row(
     options,
     gate,
     threshold,
+    *,
+    value_format="bf16",
+    diagnostics=False,
+    chunk_size=None,
 ):
     """Time model operations only. Document tokenization and compilation are excluded."""
     n = doc.shape[1]
@@ -72,6 +78,10 @@ def timing_row(
     banks = None
     start = prompt.shape[1]
     kwargs = {"options": options, "gate": gate, "threshold": threshold}
+    chunk = chunk_size or 1024
+    chunked = method == "external" and (
+        n > model.max_context or (chunk_size is not None and n > chunk)
+    )
     if method == "prompt":
         ids = jnp.concatenate((doc, prompt), 1)
         start = ids.shape[1]
@@ -90,18 +100,30 @@ def timing_row(
                 model.blocks, model.params, resident, prompt, n
             )
     elif method == "external":
-        if n <= model.max_context:
+        if not chunked:
             batch = doc, jnp.array([n])
 
             def prepare():
-                return model.prepare(batch, first, fmt)
+                return model.prepare(
+                    batch, first, fmt, options.candidate_k, value_format
+                )
         else:
-            if n % 1024:
-                raise ValueError("Long external documents require multiples of 1024")
+            if n % chunk or chunk > model.max_context:
+                raise ValueError(
+                    "Document must divide into whole chunks within the context limit"
+                )
 
             def prepare():
                 return compiled.long_bank(
-                    model.blocks, 1024, first, fmt, model.weights, model.embedding, doc
+                    model.blocks,
+                    chunk,
+                    first,
+                    fmt,
+                    model.weights,
+                    model.embedding,
+                    doc,
+                    candidate_k=options.candidate_k,
+                    value_format=value_format,
                 )
 
         setup, banks = measure(prepare, repeats)
@@ -112,17 +134,31 @@ def timing_row(
     else:
         raise ValueError(method)
     ttft, (token, cache, logits) = measure(begin, repeats)
-    if logits.devices() != {jax.device_put(0).device}:
+    if logits.devices() != set(model.devices):
         raise RuntimeError("Unexpected output device")
     tail, continuation = measure(
         lambda: model.continue_tokens(token, cache, start, steps, banks, **kwargs),
         repeats,
     )
     ids = [int(token[0]), *continuation[0].tolist()]
+    top = jax.lax.top_k(logits[0], 2)[0]
+    extra = {"prediction": int(token[0]), "logit_margin": float(top[0] - top[1])}
+    if diagnostics and banks is not None:
+        _, hits = model.forward(
+            (prompt, jnp.array([prompt.shape[1]])),
+            banks,
+            gate=gate,
+            threshold=threshold,
+            top_k=options.top_k,
+            candidate_k=options.candidate_k,
+        )
+        extra["layer_topk"] = hits[0].tolist()
+        extra["first_layer"] = first
     return {
+        **extra,
         "method": method,
         "slots": n,
-        "chunked": method == "external" and n > model.max_context,
+        "chunked": chunked,
         "build_ms": setup,
         "ttft_ms": ttft,
         "cold_ttft_ms": setup + ttft,
@@ -134,7 +170,7 @@ def timing_row(
         "target_probability": float(jax.nn.softmax(logits[0])[target]),
         "correct": ids[0] == target,
         "text": model.tokenizer.decode(ids),
-        "output_device": str(logits.device),
+        "output_device": ", ".join(map(str, model.devices)),
     }
 
 
@@ -238,6 +274,10 @@ def run_crossover(
                     "ms TTFT",
                     round(row["tokens_per_second"], 2),
                     "tok/s",
+                    "correct",
+                    row["correct"],
+                    "setup ms",
+                    round(row["build_ms"], 2),
                     flush=True,
                 )
     report["summary"] = summarize(report["rows"])
