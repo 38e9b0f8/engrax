@@ -168,13 +168,30 @@ def append_prompt(blocks, params, cache, ids, start):
     return logits.argmax(-1), updated, logits
 
 
-@partial(jax.jit, static_argnums=(0, 1, 2, 3))
-def long_bank(blocks, chunk, first, fmt, weights, embedding, ids):
+@partial(
+    jax.jit,
+    static_argnums=(0, 1, 2, 3),
+    static_argnames=("candidate_k", "value_format"),
+)
+def long_bank(
+    blocks,
+    chunk,
+    first,
+    fmt,
+    weights,
+    embedding,
+    ids,
+    *,
+    candidate_k=None,
+    value_format="bf16",
+):
     """Encode non-overlapping windows independently and restore global positions."""
 
     def encode(segment):
         batch = segment[None], jnp.array([chunk], dtype=jnp.int32)
-        return prepare(blocks, weights, embedding, batch, first, fmt, None, "bf16")
+        return prepare(
+            blocks, weights, embedding, batch, first, fmt, candidate_k, value_format
+        )
 
     segments = jax.lax.map(encode, ids.reshape(-1, chunk))
 

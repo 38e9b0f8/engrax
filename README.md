@@ -1,5 +1,9 @@
 # engrax
 
+[**Run all three Qwen 3B experiments in Colab**](https://colab.research.google.com/github/38e9b0f8/engrax/blob/main/notebooks/qwen_retrieval.ipynb) · [Custom retrieval lab](https://colab.research.google.com/github/38e9b0f8/engrax/blob/main/notebooks/retrieval_lab.ipynb)
+
+Original hardware profiler
+
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/38e9b0f8/engrax/blob/main/notebooks/colab_multi_hardware_benchmark.ipynb)
 
 Search a fixed external KV cache from JAX decoder attention. One bank can serve every example in a batch. The library operates between projection and output mixing. The host decoder owns tokenization, normalization, gating, MoE routing and generation.
@@ -162,3 +166,46 @@ trusted = eg.apply_trust(bank.layer(0), sources, minimum=0.5, margin=0.1)
 ```
 
 Use matching document IDs at append time and pass the returned view to attention. Unknown, revoked and zero-weight documents are excluded before top-k. For each supplied claim, competing values require a winner by more than the margin. Ties abstain. Positive weights scale external attention mass. The caller supplies the claims and reliability scores. Rebuild the view after updates and keep access controls separate.
+
+### Retrieval lab
+
+Open [the retrieval notebook](notebooks/retrieval_lab.ipynb) for a configurable Plotly experiment or run the following from a checkout with benchmark extras. Pick a new output folder per run.
+
+```python
+from benchmarks.experiments import Grid, run_grid
+from benchmarks.hardware_profiler import available_devices
+
+grid = Grid(
+    lengths=(128, 512, 2048),
+    hops=(1, 2),
+    keys=("int8", "fp4"),
+    examples=4,
+    repeats=3,
+    tokens=8,
+)
+devices = available_devices()
+print(grid.trials() * len(devices))
+rows = run_grid(grid, devices, "artifacts/benchmarks/routes-01")
+```
+
+A seeded dispatch corpus links order IDs to routes and routes to cities. Each record occupies 32 tokens including newline padding. Change evidence depth, hop count and corpus length independently. Direct questions identify a route. Two-hop questions identify an order. BM25 retrieves lexical matches. The graph baseline expands matches over shared route IDs. It has explicit domain structure and does not implement Microsoft's GraphRAG pipeline. Graph plus external memory restricts the bank to retrieved blocks. Dense prompting, cached prefixes and unfiltered external memory see all records. This is a controlled test of lookup and generation, with no embedding model or learned entity extraction.
+
+- For corpus scaling use 128, 512, 2048, 8192, 32768 and 131072. To study native attention separately, increase the dense prefill limit within model and device constraints. Independently encoded chunks lose cross-chunk interactions. The default 1024-token chunk size applies to external memory in the lab. Record lengths must divide into whole chunks above that size.
+- Compare BF16 and INT8 projection storage using `weights`. INT8 stores a float scale per output row and expands the current layer to BF16 for computation. Embeddings, output head, biases and norms retain checkpoint precision. No native INT8 speedup is assumed. The CPU memory check conservatively uses source checkpoint size. For memory keys use `keys` and for values use `values`. Set `candidates=(None,16)` to compare direct retrieval and BF16 reranking. Reranking retains the original keys and increases resident bytes.
+- Experimental `shards=2` partitions projection rows across two matching local devices and replicates embeddings and norms. XLA chooses communication and activation layouts. The default uses one device. Logical model and bank sizes exclude replication, index RAM, allocator overhead and scratch.
+- Timing uses warmed, synchronized model calls. Search includes host record selection and transfer of selected tokens. The hybrid pays for building a query-specific bank on each request. The chart amortizes index construction and reusable prefix or bank preparation over a configurable number of uses. This is a cost estimate. Corpus synthesis, tokenization, model loading, compilation and diagnostics are excluded. Decode rate excludes the first prediction. Accuracy checks the first city token only. Inspect evidence coverage separately.
+- Each trial writes one JSON line before the next trial begins. The completed ZIP contains settings, raw rows, an offline Plotly chart when there are successful trials and paired diagnostics. Hardware comparisons match the checkpoint revision and task, report top-token changes and average per-head Jaccard overlap for each memory layer's final query. Empty diagnostics mean no comparison was possible. Cloud kernel resets may lose local files. Download completed runs before switching runtimes.
+
+### Automatic Qwen 3B experiments
+
+Open [Qwen retrieval](notebooks/qwen_retrieval.ipynb) on a fresh Colab runtime and choose **Run all**. From a checkout with benchmark extras, use `python -m benchmarks.presets`. The runner selects one accelerator when available and otherwise uses CPU. It downloads Qwen2.5-3B-Instruct once, runs BF16 projection weights first, then reloads with INT8 projections for Compression.
+
+| Sweep | Corpus tokens | Projection weights | Memory keys | k | Rerank | Examples per setting | Tokens generated |
+|---|---|---|---|---|---|---|---|
+| Quality | 512, 2048 | BF16 | BF16, INT8, FP4 | 4 | off, 16 | 40 | 4 |
+| Scaling | 2048, 8192, 32768, 131072 | BF16 | INT8 | 4 | off | 4 | 16 |
+| Compression | 2048 | BF16, INT8 | INT8, FP4 | 4, 8 | off, 16 | 8 | 8 |
+
+[Hybrid retrieval](benchmarks/hybrid.py) combines BM25 (65% weight after normalizing by the maximum) with cosine similarity of mean checkpoint token embeddings (35%). It follows explicit route IDs from the highest-ranked record and selects two records. The control appends them as text. Engrax stores independent 32-token pre-RoPE KV blocks for all records in temporary memory-mapped files, then gathers only the selected blocks into a compact 64-slot timeline. The same stored keys support multiple top-k and rerank settings. Independent blocks lack the cross-record conditioning of a dense prefix. The vector lookup scans the corpus. This is a synthetic graph-assisted retrieval study, with no LLM graph extraction or vector database.
+
+The 131072-token corpus needs approximately 4 GB of temporary disk plus model files. It does not expand the model's native attention window. Each batch of up to eight questions uses a seeded corpus, with matching orders across lengths. The report includes the text control once per weight and corpus setting. It measures evidence coverage, exact first-city-token accuracy, target probability, generated text, batch first-token latency, aggregate decode throughput and per-example request cost. Setup includes first-use compilation and is separate from online timing. Logical KV storage omits rerank originals for direct retrieval even when both modes share a backing store. Results stream to JSONL and the final ZIP contains summaries and interactive Plotly reports. The Colab output folder is under `/content/engrax-results/`.
