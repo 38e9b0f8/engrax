@@ -8,6 +8,7 @@ import statistics
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 import jax
@@ -21,6 +22,7 @@ from engrax import (
     extended_gqa_attention,
     retrieve_topk,
 )
+from engrax.bank import select_precision
 
 
 def available_devices() -> list[jax.Device]:
@@ -40,7 +42,7 @@ def latency(fn, args: tuple, repeats: int, device: jax.Device) -> float:
     """Median synchronized dispatch time in milliseconds."""
     result = jax.block_until_ready(fn(*args))
     if any(x.devices() != {device} for x in jax.tree_util.tree_leaves(result)):
-        raise RuntimeError(f"{fn.__name__} outputs were not on {device}")
+        raise RuntimeError(f"{fn} outputs were not on {device}")
     del result
     for _ in range(2):
         jax.block_until_ready(fn(*args))
@@ -59,8 +61,12 @@ def profile(
     export: bool,
     key_format: str = "int8",
     export_folder: str = "stablehlo",
+    value_format: str = "bf16",
+    rerank: bool = False,
 ) -> Path:
     device = jax.device_put(0).device
+    if key_format == "auto":
+        key_format = select_precision(device.platform, 128)
     name = device.device_kind
     if device.platform == "cpu":
         name += f" {platform.machine()}"
@@ -80,27 +86,58 @@ def profile(
             name = match.group(1)
     print(device.platform, name)
     suffix = "" if key_format == "int8" else "_" + key_format
+    if value_format != "bf16":
+        suffix += "_v" + value_format
+    if rerank:
+        suffix += "_rerank"
     rows = []
     q = random.normal(random.key(1), (1, 8, 1, 128))
     local = random.normal(random.key(2), (1, 2, 128, 128))
     for capacity in capacities:
         x = random.normal(random.key(0), (1, 2, capacity, 128))
         layer = append_memories(
-            create_memory_bank(1, 2, capacity, 128, key_format=key_format), x, x
+            create_memory_bank(
+                1,
+                2,
+                capacity,
+                128,
+                key_format=key_format,
+                value_format=value_format,
+                retain_originals=rerank,
+            ),
+            x,
+            x,
         ).layer(0)
         jax.block_until_ready(layer)
         del x
         scan = (
             layer.keys_int8.nbytes + layer.key_scales.nbytes + layer.valid_mask.nbytes
         )
+        storage = sum(a.nbytes for a in jax.tree_util.tree_leaves(layer))
+        key_bytes = (
+            layer.keys_int8.nbytes + layer.key_scales.nbytes + layer.norms.nbytes
+        )
+        if layer.originals is not None:
+            key_bytes += layer.originals.nbytes
         for k in ks:
+            candidate_k = min(capacity, 4 * k) if rerank else None
             args = (q, local, local, layer, k)
-            search = latency(retrieve_topk, (q, layer, k), repeats, device)
-            step = latency(extended_gqa_attention, args, repeats, device)
+            search = latency(
+                partial(retrieve_topk, candidate_k=candidate_k),
+                (q, layer, k),
+                repeats,
+                device,
+            )
+            step = latency(
+                partial(extended_gqa_attention, candidate_k=candidate_k),
+                args,
+                repeats,
+                device,
+            )
             if export:
-                ir = extended_gqa_attention.lower(*args).compiler_ir(
-                    dialect="stablehlo"
-                )
+                ir = extended_gqa_attention.lower(
+                    *args, candidate_k=candidate_k
+                ).compiler_ir(dialect="stablehlo")
                 output_path(
                     export_folder, f"attention{suffix}_{capacity}_{k}.mlir"
                 ).write_text(str(ir))
@@ -121,12 +158,10 @@ def profile(
                     "retrieval_ms": search,
                     "attention_ms": step,
                     "peak_MB": peak / 1e6 if peak else None,
-                    "bank_MB": (scan + layer.values.nbytes) / 1e6,
+                    "bank_MB": storage / 1e6,
                     "effective_GBs": scan / search / 1e6,
-                    "key_ratio": 2
-                    * layer.values.size
-                    / (scan - layer.valid_mask.nbytes),
-                    "kv_ratio": 2 * layer.values.nbytes / (scan + layer.values.nbytes),
+                    "key_ratio": 2 * layer.values.size / key_bytes,
+                    "kv_ratio": 4 * layer.values.size / storage,
                 }
             )
         del layer
@@ -149,6 +184,8 @@ def profile(
                     str(d) for d in jax.local_devices(backend=device.platform)
                 ],
                 "key_format": key_format,
+                "value_format": value_format,
+                "rerank": rerank,
                 "platform": device.platform,
                 "jax": jax.__version__,
                 "repeats": repeats,
@@ -168,6 +205,16 @@ if __name__ == "__main__":
     p.add_argument("--ks", nargs="+", type=int, default=[16, 32, 64])
     p.add_argument("--repeats", type=int, default=10)
     p.add_argument("--export-stablehlo", action="store_true")
-    p.add_argument("--format", choices=["int8", "fp4"], default="int8")
+    p.add_argument("--format", choices=["int8", "bf16", "fp4", "auto"], default="int8")
+    p.add_argument("--value-format", choices=["int8", "bf16"], default="bf16")
+    p.add_argument("--rerank", action="store_true")
     a = p.parse_args()
-    profile(a.capacities, a.ks, a.repeats, a.export_stablehlo, a.format)
+    profile(
+        a.capacities,
+        a.ks,
+        a.repeats,
+        a.export_stablehlo,
+        a.format,
+        value_format=a.value_format,
+        rerank=a.rerank,
+    )
