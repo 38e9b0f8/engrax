@@ -112,3 +112,80 @@ def test_multilayer_reference():
         np.testing.assert_allclose(
             actual.astype(float), expected.astype(float), atol=0.04
         )
+
+    # Generation must advance positions in a fixed-size cache without attending
+    # to the unwritten tail. Compare with full-prefix recomputation.
+    for bank in (None, banks, model.prepare(doc, 1, "int8")):
+        ids = prompt[0]
+        first, cache, _ = model.begin(ids, 3, bank)
+        tokens = model.continue_tokens(first, cache, ids.shape[1], 3, bank)
+        for i in range(3):
+            ids = jnp.concatenate((ids, first[:, None]), axis=1)
+            logits, _ = model.forward(
+                (ids, jnp.full((2,), ids.shape[1])), bank, gate=1.0, threshold=-2.0
+            )
+            first = logits.argmax(-1)
+            np.testing.assert_array_equal(tokens[:, i], first)
+
+    from benchmarks import compiled
+
+    prefix = doc[0][:1]
+    suffix = prompt[0][:1]
+    _, cache, _ = model.begin(prefix, 5)
+    _, _, cached = compiled.append_prompt(model.blocks, model.params, cache, suffix, 4)
+    _, _, dense = model.begin(jnp.concatenate((prefix, suffix), 1), 3)
+    np.testing.assert_allclose(cached.astype(float), dense.astype(float), atol=0.04)
+    joined = compiled.long_bank(
+        model.blocks, 2, 0, "int8", model.weights, model.embedding, prefix
+    )
+    assert joined.valid_mask.shape == (2, 1, 4)
+    np.testing.assert_array_equal(joined.positions[0, 0], jnp.arange(4))
+    for layer in range(2):
+        for p, size in zip("qkv", (8, 4, 4)):
+            weights[f"model.layers.{layer}.self_attn.{p}_proj.bias"] = jnp.zeros(
+                size, jnp.bfloat16
+            )
+    biased = Decoder(dict(cfg, model_type="qwen2"), weights)
+    np.testing.assert_array_equal(biased.forward(prompt)[0], model.forward(prompt)[0])
+
+
+def test_strict_break_even():
+    from benchmarks.crossover import break_even
+
+    rows = [
+        {"slots": 128, "method": m, "build_ms": b, "request_ms": r}
+        for m, b, r in [
+            ("prompt", 0, 10),
+            ("cached_prefix", 15, 5),
+            ("external", 10, 5),
+        ]
+    ]
+    assert [x["sustained_break_even_queries"] for x in break_even(rows)] == [3, 1]
+    rows[1]["request_ms"] = 4
+    assert break_even(rows)[1]["sustained_break_even_queries"] is None
+
+
+def test_trace_requires_device_events(tmp_path):
+    import gzip
+
+    from benchmarks.profiling import trace_summary
+
+    meta = {"name": "process_name", "pid": 2, "args": {"name": "/device:GPU:0"}}
+    for pid in (1, 2):
+        event = {"name": "kernel", "pid": pid, "ph": "X", "dur": 5}
+        with gzip.open(tmp_path / "perfetto_trace.json.gz", "wt") as f:
+            json.dump({"traceEvents": [meta, event]}, f)
+        assert trace_summary(tmp_path)["gpu_trace_verified"] == (pid == 2)
+
+    events = [
+        meta,
+        {"pid": 1, "ph": "X", "name": "external_decode", "ts": 100, "dur": 1000},
+        {**event, "ts": 50, "dur": 650},
+        {**event, "ts": 500, "dur": 400},
+    ]
+    with gzip.open(tmp_path / "perfetto_trace.json.gz", "wt") as f:
+        json.dump({"traceEvents": events}, f)
+    assert trace_summary(tmp_path)["gpu_stage_coverage"]["external_decode"] == {
+        "events": 2,
+        "covered_ms": 0.8,
+    }

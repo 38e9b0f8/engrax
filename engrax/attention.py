@@ -13,6 +13,7 @@ from .search import retrieve_topk
 
 @partial(
     jax.jit,
+    inline=True,
     static_argnames=(
         "top_k",
         "return_indices",
@@ -22,6 +23,7 @@ from .search import retrieve_topk
         "candidate_k",
         "restore_norms",
         "tile_size",
+        "local_keys_rotated",
     ),
 )
 def extended_gqa_attention(
@@ -45,10 +47,14 @@ def extended_gqa_attention(
     candidate_k: int | None = None,
     tile_size: int | None = None,
     restore_norms: bool = True,
+    slot_trust: Array | None = None,
+    query_start: int | Array | None = None,
+    local_keys_rotated: bool = False,
 ) -> Array | tuple[Array, Array]:
     """Attend to a prior-only bank and right-aligned causal local tokens.
 
-    Inputs are unrotated [batch, heads, time, dim]. True mask entries allow
+    Inputs are [batch, heads, time, dim]. Set local_keys_rotated only for
+    a cache already rotated at absolute local indices. True mask entries allow
     local attention. Returned IDs identify eligible physical slots per head.
     """
     b, h, t, d = q.shape
@@ -61,6 +67,19 @@ def extended_gqa_attention(
     ):
         raise ValueError(
             "local KV must match bank heads and widths and include the query suffix"
+        )
+    if bank_layer.trust is not None:
+        slot_trust = (
+            bank_layer.trust
+            if slot_trust is None
+            else bank_layer.trust * jnp.clip(slot_trust, 0.0, 1.0)
+        )
+    if slot_trust is not None:
+        if slot_trust.shape != bank_layer.valid_mask.shape:
+            raise ValueError("slot_trust must match capacity")
+        slot_trust = jnp.where(jnp.isfinite(slot_trust), jnp.clip(slot_trust, 0, 1), 0)
+        bank_layer = bank_layer._replace(
+            valid_mask=bank_layer.valid_mask & (slot_trust > 0)
         )
     if local_start is not None and bank_layer.positions is not None:
         bank_layer = bank_layer._replace(
@@ -78,11 +97,15 @@ def extended_gqa_attention(
     gate = jnp.clip(jnp.asarray(memory_gate, jnp.float32), 0, 1)
     if active_layers is not None:
         gate = jnp.where(active_layers[layer_index], gate, 0.0)
+    if slot_trust is not None:
+        gate = gate * slot_trust[jnp.maximum(hits.indices, 0)]
     indices = jnp.where(gate > 0, hits.indices, -1)
     pos = jnp.arange(n)
-    suffix = pos[n - t :]
+    suffix = pos[n - t :] if query_start is None else query_start + jnp.arange(t)
     query = rotate(q, suffix, rope).astype(jnp.bfloat16)
-    local = rotate(k_local, pos, rope).astype(jnp.bfloat16)
+    local = (k_local if local_keys_rotated else rotate(k_local, pos, rope)).astype(
+        jnp.bfloat16
+    )
     offsets = jnp.arange(-top_k, 0)
     if rope is not None and bank_layer.positions is not None:
         positions = bank_layer.positions
@@ -104,7 +127,10 @@ def extended_gqa_attention(
     if logit_softcap is not None:
         logits = logit_softcap * jnp.tanh(logits / logit_softcap)
     # Multiply external probability mass before joint normalization.
-    logits = logits.at[..., :top_k].add(jnp.log(jnp.maximum(gate, 1e-30)))
+    logits = jnp.concatenate(
+        (logits[..., :top_k] + jnp.log(jnp.maximum(gate, 1e-30)), logits[..., top_k:]),
+        -1,
+    )
     allowed = pos <= suffix[:, None]
     if window is not None:
         allowed &= pos > suffix[:, None] - window

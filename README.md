@@ -133,3 +133,32 @@ Run the same check locally after installing the benchmark extras.
 ```sh
 python -c 'from benchmarks.pretrained import evaluate_checkpoint; print(evaluate_checkpoint())'
 ```
+
+### Generation and GPU profiling
+
+From a checkout with the benchmark extras installed, run a short comparison or the full six-length sweep.
+
+```sh
+python -m benchmarks.crossover --lengths 128 512 2048 --tokens 8 --examples 4 --trace
+python -m benchmarks.crossover --model HuggingFaceTB/SmolLM2-1.7B --format int8 --max-bank-mb 4096
+```
+
+The Colab controls are `generation_sweep`, `generation_examples` and `capture_trace`. The extended sweep uses 128, 512, 2,048, 8,192, 32,768 and 131,072 document tokens. Each example embeds one workplace record in repetitive filler. This measures scaling on a controlled retrieval task. Use the separate paired study for broader accuracy comparisons.
+
+- Compare a fresh prompt, a reusable dense KV prefix and an external bank. All three generate a fixed number of greedy tokens including the first prediction. Only the first token is scored. Warm first-token latency excludes document setup, compilation and tokenization. Decode throughput excludes the first token. The JSON includes generated text, synchronized setup costs, logical cache sizes and costs amortized over 1, 10 and 100 queries. A null sustained break-even means repeated use does not eventually win under the measured timings.
+- Dense methods skip requests beyond the checkpoint context limit. Longer external documents use independently encoded 1,024-token chunks with global slot positions. This loses cross-chunk context and can extrapolate rotary positions. Results at those lengths establish neither dense equivalence nor a speedup. The bank budget excludes weights, caches and compiler scratch. Start small on shared runtimes.
+- The benchmark decoder packs QKV and gate/up projections and uses compiled scans across layers and generated tokens. Search and attention share an XLA program. The compiler decides kernel boundaries. Long causal prefills use tiled online softmax with grouped KV heads. This draws on [NVIDIA's tiled attention discussion](https://developer.nvidia.com/blog/tuning-flash-attention-for-peak-performance-in-nvidia-cuda-tile/). Device scheduling stays with XLA. The code does not request CUDA Graph capture or [CANN double buffering](https://www.hiascend.com/en-sg/document/detail/en/canncommercial/850/opdevg/Ascendcopdevg/atlas_ascendc_10_10010.html).
+- The optional warmed 128-token trace runs separately from timing. Inspect `artifacts/traces/` or the Colab ZIP locally with Perfetto. Traces can contain machine details and paths. Only GPU timeline events set `gpu_trace_verified`. Event durations can overlap. Compiler fusion counts alone say nothing about elapsed GPU time.
+- Qwen2.5-3B-Instruct and 7B-Instruct are experimental raw continuation options with biased QKV projections. The runner does not apply chat templates. Weights must fit on one device with headroom for loading and inference.
+
+### Source reliability
+
+```python
+sources = [
+    eg.Source(10, 0.95, claim="handover", value="Monday"),
+    eg.Source(11, 0.60, claim="handover", value="Tuesday"),
+]
+trusted = eg.apply_trust(bank.layer(0), sources, minimum=0.5, margin=0.1)
+```
+
+Use matching document IDs at append time and pass the returned view to attention. Unknown, revoked and zero-weight documents are excluded before top-k. For each supplied claim, competing values require a winner by more than the margin. Ties abstain. Positive weights scale external attention mass. The caller supplies the claims and reliability scores. Rebuild the view after updates and keep access controls separate.

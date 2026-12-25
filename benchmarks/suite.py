@@ -9,11 +9,13 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import jax
 
-from benchmarks.charts import latency_chart, quality_chart
+from benchmarks.charts import crossover_chart, latency_chart, quality_chart
+from benchmarks.crossover import run_crossover, trace_decoder
+from benchmarks.decoder import load_model
 from benchmarks.distributed import check_shards
 from benchmarks.hardware_profiler import profile
 from benchmarks.model_matrix_eval import MODELS, evaluate
-from benchmarks.pretrained import evaluate_checkpoint
+from benchmarks.pretrained import evaluate_checkpoint, start_layer
 from engrax.bank import select_precision
 
 
@@ -66,6 +68,10 @@ def run_suite(
     seed=42,
     dataset="controlled",
     runtime_label="",
+    generation_lengths=(),
+    generated_tokens=8,
+    generation_examples=1,
+    trace=False,
 ) -> tuple[Path, list[dict]]:
     """Continue onto the next backend if one stage fails."""
     out = Path("artifacts/colab")
@@ -136,11 +142,30 @@ def run_suite(
                     report["sharding"] = check_shards(peers, fmt)
                 except Exception as exc:  # noqa: BLE001 - retain single-device measurements
                     report["errors"]["sharding"] = str(exc)
+                if probes:
+                    try:
+                        report["models"] = [
+                            evaluate(name, Path("checkpoints"), 8, fmt)
+                            for name in MODELS
+                        ]
+                    except Exception as exc:  # noqa: BLE001 - isolate independent backend stages
+                        report["errors"]["probes"] = str(exc)
+                        print("Projection probes failed", exc)
                 if checkpoint != "skip":
+                    try:
+                        decoder = load_model(checkpoint)
+                    except Exception as exc:  # noqa: BLE001 - preserve other runtime results
+                        report["errors"]["pretrained"] = str(exc)
+                        print("Checkpoint failed", exc)
+                        archive.writestr(
+                            f"{label}/summary.json", json.dumps(report, indent=2)
+                        )
+                        continue
                     try:
                         report["pretrained"] = evaluate_checkpoint(
                             checkpoint,
                             fmt,
+                            decoder=decoder,
                             scope=scope,
                             gate=gate,
                             threshold=threshold,
@@ -166,15 +191,43 @@ def run_suite(
                     except Exception as exc:  # noqa: BLE001 - isolate independent backend stages
                         report["errors"]["pretrained"] = str(exc)
                         print("Checkpoint failed", exc)
-                if probes:
-                    try:
-                        report["models"] = [
-                            evaluate(name, Path("checkpoints"), 8, fmt)
-                            for name in MODELS
-                        ]
-                    except Exception as exc:  # noqa: BLE001 - isolate independent backend stages
-                        report["errors"]["probes"] = str(exc)
-                        print("Projection probes failed", exc)
+                    if generation_lengths:
+                        try:
+                            study = run_crossover(
+                                decoder,
+                                generation_lengths,
+                                tokens=generated_tokens,
+                                examples=generation_examples,
+                                fmt=fmt,
+                                scope=scope,
+                                gate=gate,
+                                threshold=threshold,
+                            )
+                            study["model"] = checkpoint
+                            report["generation"] = study
+                            archive.writestr(
+                                f"{label}/generation.html",
+                                crossover_chart(study).to_html(),
+                            )
+                        except Exception as exc:  # noqa: BLE001 - keep other stages
+                            report["errors"]["generation"] = str(exc)
+                    if trace:
+                        try:
+                            directory = Path("artifacts/traces") / bundle.stem / label
+                            report["trace"] = trace_decoder(
+                                decoder,
+                                directory,
+                                fmt,
+                                start_layer(decoder, scope),
+                                gate,
+                                threshold,
+                                4,
+                            )
+                            for file in directory.rglob("perfetto_trace.json.gz"):
+                                archive.write(file, f"{label}/perfetto_trace.json.gz")
+                        except Exception as exc:  # noqa: BLE001 - optional accelerator profiler
+                            report["errors"]["trace"] = str(exc)
+                    del decoder
             archive.writestr(f"{label}/summary.json", json.dumps(report, indent=2))
         archive.writestr("summary.json", json.dumps({"runs": reports}, indent=2))
     return bundle, reports

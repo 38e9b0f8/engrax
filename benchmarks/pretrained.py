@@ -29,6 +29,7 @@ def evaluate_checkpoint(
     key_format: str = "int8",
     *,
     offline: bool = False,
+    decoder=None,
     scope="last_quarter",
     gate=0.1,
     threshold=0.25,
@@ -44,7 +45,8 @@ def evaluate_checkpoint(
         raise ValueError(
             "Gate must be in [0,1], count nonnegative and batch size positive"
         )
-    decoder = load_model(model, offline)
+    if decoder is None:
+        decoder = load_model(model, offline)
     document = "The secret color assigned to the town of Norvik is blue. The town of Selka uses red."
     prompt = "The secret color assigned to the town of Norvik is"
     target = " blue"
@@ -66,7 +68,7 @@ def evaluate_checkpoint(
         )
     extended, hits = decoder.forward(
         batch,
-        {i: b for i, b in banks.items() if i >= first},
+        jax.tree.map(lambda a: a[first:], banks),
         gate=gate,
         threshold=threshold,
         candidate_k=candidate_k,
@@ -174,7 +176,7 @@ def evaluate_cases(decoder, count, seed, batch_size, first, gate, dataset, thres
                 banks = prefix_banks
                 options = {"gate": 1.0, "threshold": -2.0, "top_k": 4}
             elif name == "bf16":
-                banks = {i: layer for i, layer in prefix_banks.items() if i >= first}
+                banks = jax.tree.map(lambda a: a[first:], prefix_banks)
                 prefix_banks = None
             elif name not in ("no_memory", "in_prompt"):
                 source = name if name in ("irrelevant", "conflicting") else "document"
@@ -265,7 +267,7 @@ if __name__ == "__main__":
     )
     path = output_path(
         "benchmarks",
-        f"quality_{args.model.split('/')[-1]}_{args.scope}_{args.gate}_{args.threshold}_{args.dataset}.json",
+        f"quality_{args.model.split('/')[-1]}_{args.scope}_{args.gate}_{args.threshold}_{args.dataset}_{args.count}.json",
     )
     path.write_text(json.dumps(report, indent=2, allow_nan=False))
     print(path, report.get("evaluation", {}).get("summary"))

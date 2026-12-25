@@ -1,6 +1,7 @@
 """Small Llama-layout JAX inference runner for the SmolLM2 evaluation."""
 
 import json
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -11,10 +12,17 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from tokenizers import Tokenizer
 
-from engrax import append_memories, create_memory_bank, extended_gqa_attention
+from engrax import append_memories, create_memory_bank
 from engrax.rope import Rope, rotate
+from engrax.tiled import tiled_prefill
 
-MODELS = tuple("HuggingFaceTB/SmolLM2-" + size for size in ("135M", "360M", "1.7B"))
+from . import compiled
+
+DEFAULT_OPTIONS = compiled.Options()
+MODELS = tuple("HuggingFaceTB/SmolLM2-" + size for size in ("135M", "360M", "1.7B")) + (
+    "Qwen/Qwen2.5-3B-Instruct",
+    "Qwen/Qwen2.5-7B-Instruct",
+)
 
 
 def load_model(model, offline=False):
@@ -30,12 +38,27 @@ def load_model(model, offline=False):
     )
     config = json.loads((root / "config.json").read_text())
     device = jax.device_put(0).device
-    weights = {}
-    for path in sorted(root.glob("model*.safetensors")):
-        with safe_open(str(path), framework="flax") as f:
-            for name in f.keys():  # noqa: SIM118 - safe_open is not iterable
-                weights[name] = jax.device_put(f.get_tensor(name), device)
-    decoder = Decoder(config, weights)
+    # Materialize one parameter family at a time, limiting peak memory for
+    # multi-shard checkpoints. No second full copy of the decoder is kept.
+    with ExitStack() as stack:
+        shards = {}
+        for path in sorted(root.glob("model*.safetensors")):
+            f = stack.enter_context(safe_open(str(path), framework="flax"))
+            shards.update(dict.fromkeys(f.keys(), f))
+
+        class Weights:
+            def __contains__(self, key):
+                return key in shards
+
+            def get(self, key, default):
+                if key not in shards:
+                    return default
+                return self[key]
+
+            def __getitem__(self, key):
+                return jax.device_put(shards[key].get_tensor(key), device)
+
+        decoder = Decoder(config, Weights())
     decoder.tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
     decoder.revision = root.name
     return decoder
@@ -78,25 +101,30 @@ class Blocks:
     def project(self, x, w):
         z = norm(x, w["input_layernorm"], self.eps)
 
-        def split(p, h):
-            return (
-                (z @ w["self_attn." + p + "_proj"].T)
-                .reshape(*x.shape[:2], h, self.width)
-                .swapaxes(1, 2)
-            )
+        qkv = z @ w["qkv"].T
+        if "qkv_bias" in w:
+            qkv += w["qkv_bias"]
 
-        return split("q", self.heads), split("k", self.kv), split("v", self.kv)
+        def split(y, h):
+            return y.reshape(*x.shape[:2], h, self.width).swapaxes(1, 2)
+
+        q, k, v = jnp.split(
+            qkv, [self.heads * self.width, (self.heads + self.kv) * self.width], -1
+        )
+        return split(q, self.heads), split(k, self.kv), split(v, self.kv)
 
     def finish(self, x, w, y):
         x = x + y.swapaxes(1, 2).reshape(x.shape) @ w["self_attn.o_proj"].T
         z = norm(x, w["post_attention_layernorm"], self.eps)
-        gated = jax.nn.silu(z @ w["mlp.gate_proj"].T) * (z @ w["mlp.up_proj"].T)
+        gate, up = jnp.split(z @ w["gate_up"].T, 2, -1)
+        gated = jax.nn.silu(gate) * up
         return x + gated @ w["mlp.down_proj"].T
 
     @partial(jax.jit, static_argnums=0)
     def local(self, x, w):
         q, k, v = self.project(x, w)
-        return self.finish(x, w, reference_attention(q, k, v, self.rope)), k, v
+        attn = tiled_prefill if q.shape[2] > 256 else reference_attention
+        return self.finish(x, w, attn(q, k, v, self.rope)), k, v
 
     @partial(
         jax.jit,
@@ -121,26 +149,6 @@ class Blocks:
 
         return jax.vmap(one)(k, v, lengths)
 
-    @partial(jax.jit, static_argnums=0, static_argnames=("candidate_k", "top_k"))
-    def extended(self, x, w, banks, gate, threshold, candidate_k, top_k):
-        def attend(q, k, v, bank):
-            y, ids = extended_gqa_attention(
-                q[None],
-                k[None],
-                v[None],
-                bank,
-                top_k,
-                rope=self.rope,
-                memory_gate=gate,
-                return_indices=True,
-                sim_threshold=threshold,
-                candidate_k=candidate_k,
-            )
-            return y[0], ids[0]
-
-        y, ids = jax.vmap(attend)(*self.project(x, w), banks)
-        return self.finish(x, w, y), ids
-
 
 class Decoder:
     """Right-padded batches with independent per-example memory banks."""
@@ -155,16 +163,32 @@ class Decoder:
         self.embedding = weights["model.embed_tokens.weight"]
         self.final = weights["model.norm.weight"]
         self.output = weights.get("lm_head.weight", self.embedding)
-        self.layers = []
-        for i in range(cfg["num_hidden_layers"]):
-            prefix = f"model.layers.{i}."
-            self.layers.append(
-                {
-                    n[len(prefix) : -7]: v
-                    for n, v in weights.items()
-                    if n.startswith(prefix) and n.endswith(".weight")
-                }
-            )
+        self.max_context = cfg.get("max_position_embeddings", 8192)
+        self.layers = range(cfg["num_hidden_layers"])
+
+        def stack(names, suffix="weight"):
+            def read(i):
+                xs = [weights[f"model.layers.{i}.{name}.{suffix}"] for name in names]
+                return xs[0] if len(xs) == 1 else jnp.concatenate(xs, axis=0)
+
+            return jnp.stack([read(i) for i in self.layers]).block_until_ready()
+
+        names = (
+            "input_layernorm",
+            "post_attention_layernorm",
+            "self_attn.o_proj",
+            "mlp.down_proj",
+        )
+        self.weights = {name: stack([name]) for name in names}
+        qkv = ["self_attn." + p + "_proj" for p in "qkv"]
+        self.weights["qkv"] = stack(qkv)
+        self.weights["gate_up"] = stack(["mlp.gate_proj", "mlp.up_proj"])
+        if (
+            cfg.get("model_type") == "qwen2"
+            or "model.layers.0.self_attn.q_proj.bias" in weights
+        ):
+            self.weights["qkv_bias"] = stack(qkv, "bias")
+        self.params = (self.embedding, self.weights, self.final, self.output)
 
     def encode(self, text):
         return self.tokenizer.encode(text, add_special_tokens=False).ids
@@ -178,43 +202,75 @@ class Decoder:
         )
 
     def prepare(self, batch, first, fmt="int8", candidate_k=None, value_format="bf16"):
-        ids, lengths = batch
-        x = self.embedding[ids]
-        banks = {}
-        for i, w in enumerate(self.layers):
-            x, k, v = self.blocks.local(x, w)
-            if i >= first:
-                banks[i] = self.blocks.store(
-                    k,
-                    v,
-                    lengths,
-                    fmt=fmt,
-                    candidate_k=candidate_k,
-                    value_format=value_format,
-                )
-        return banks
+        if not 0 <= first < len(self.layers):
+            raise ValueError("first memory layer outside decoder")
+        return compiled.prepare(
+            self.blocks,
+            self.weights,
+            self.embedding,
+            batch,
+            first,
+            fmt,
+            candidate_k,
+            value_format,
+        )
 
     def forward(
         self, batch, banks=None, *, gate=0.1, threshold=0.25, candidate_k=None, top_k=4
     ):
-        ids, lengths = batch
-        x = self.embedding[ids]
-        selected = []
-        rows = jnp.arange(len(ids))
-        for i, w in enumerate(self.layers):
-            if banks is None or i not in banks:
-                x, _, _ = self.blocks.local(x, w)
-            else:
-                x, indices = self.blocks.extended(
-                    x,
-                    w,
-                    banks[i],
-                    gate,
-                    threshold,
-                    candidate_k=candidate_k,
-                    top_k=top_k,
-                )
-                selected.append(indices[rows, :, lengths - 1, :])
-        final = norm(x[rows, lengths - 1], self.final, self.eps)
-        logits = (final @ self.output.T).astype(jnp.float32)
-        return logits, jnp.stack(selected, 1) if selected else None
+        return compiled.prefill(
+            self.blocks,
+            compiled.Options(top_k, candidate_k),
+            0,
+            self.params,
+            batch,
+            banks,
+            gate,
+            threshold,
+        )[:2]
+
+    def begin(
+        self,
+        ids,
+        steps,
+        banks=None,
+        *,
+        options=DEFAULT_OPTIONS,
+        gate=1.0,
+        threshold=-2.0,
+    ):
+        """Prefill a batch of unpadded prompts and select the first output token."""
+        if steps < 1 or ids.shape[1] + steps > self.max_context:
+            raise ValueError("generation exceeds configured context")
+        batch = ids, jnp.full((ids.shape[0],), ids.shape[1], jnp.int32)
+        logits, _, cache = compiled.prefill(
+            self.blocks, options, steps, self.params, batch, banks, gate, threshold
+        )
+        return logits.argmax(-1), cache, logits
+
+    def continue_tokens(
+        self,
+        first_token,
+        cache,
+        start,
+        steps,
+        banks=None,
+        *,
+        options=DEFAULT_OPTIONS,
+        gate=1.0,
+        threshold=-2.0,
+    ):
+        if steps < 1 or start < 1 or start + steps > cache[0].shape[3]:
+            raise ValueError("invalid cache range")
+        return compiled.decode(
+            self.blocks,
+            options,
+            steps,
+            self.params,
+            first_token,
+            cache,
+            start,
+            banks,
+            gate,
+            threshold,
+        )

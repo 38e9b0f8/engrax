@@ -152,3 +152,46 @@ def test_layer_selection_and_int8_values():
     )
     assert (ids == 0).all()
     np.testing.assert_allclose(y.astype(float), x, atol=0.01)
+
+
+def test_tiled_prefill():
+    from benchmarks.decoder import reference_attention
+    from engrax.tiled import tiled_prefill
+
+    q, k, v = [
+        jax.random.normal(jax.random.key(i), (2, h, 49, 16), dtype=jnp.bfloat16)
+        for i, h in enumerate((4, 2, 2))
+    ]
+    rope = Rope(1e5)
+    actual = jax.jit(lambda q, k, v: tiled_prefill(q, k, v, rope, 16))(q, k, v)
+    ref = reference_attention(q, k, v, rope)
+    np.testing.assert_allclose(actual.astype(float), ref.astype(float), atol=0.018)
+
+
+def test_conflicts_and_gate():
+    from engrax import Source, apply_trust, source_weights
+
+    ids = jnp.array([7, 8, 9, 10, 11])
+    sources = [
+        Source(7, 0.9, "site", "Paris"),
+        Source(8, 0.8, "site", "Rome"),
+        Source(9, 1.0, revoked=True),
+        Source(10, 0.5),
+    ]
+    trust = source_weights(ids, sources, margin=0.15)
+    np.testing.assert_allclose(trust, [0, 0, 0, 0.5, 0])
+    np.testing.assert_allclose(source_weights(ids, sources), [0.9, 0, 0, 0.5, 0])
+    x = jnp.ones((1, 1, 5, 4))
+    bank = append_memories(create_memory_bank(1, 1, 5, 4), x, x, document_ids=ids)
+    q = x[:, :, :1]
+    y, hits = extended_gqa_attention(
+        q, q, q * 0, bank.layer(0), 1, slot_trust=trust, return_indices=True
+    )
+    assert int(hits.item()) == 3
+    np.testing.assert_allclose(y.astype(float), 1 / 3, atol=0.005)
+    trusted = apply_trust(bank.layer(0), sources, margin=0.15)
+    trusted_output, selected = extended_gqa_attention(
+        q, q, q * 0, trusted, 1, return_indices=True
+    )
+    np.testing.assert_array_equal(selected, hits)
+    np.testing.assert_array_equal(trusted_output, y)

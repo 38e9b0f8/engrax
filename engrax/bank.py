@@ -20,6 +20,7 @@ class BankLayer(NamedTuple):
     document_ids: Array | None = None
     value_scales: Array | None = None
     originals: Array | None = None
+    trust: Array | None = None
 
 
 @chex.dataclass(frozen=True)
