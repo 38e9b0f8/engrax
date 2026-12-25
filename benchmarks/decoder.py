@@ -25,6 +25,45 @@ MODELS = tuple("HuggingFaceTB/SmolLM2-" + size for size in ("135M", "360M", "1.7
 )
 
 
+def available_host_bytes(proc=Path("/proc"), cgroup=Path("/sys/fs/cgroup")):
+    """Conservative Linux headroom, including the notebook container limit."""
+    limits = []
+    try:
+        for line in (proc / "meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                limits.append(int(line.split()[1]) * 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    for cap, usage in [
+        ("memory.max", "memory.current"),
+        ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes"),
+    ]:
+        try:
+            limits.append(
+                int((cgroup / cap).read_text()) - int((cgroup / usage).read_text())
+            )
+        except (OSError, ValueError):
+            continue
+    return min(limits, default=None)
+
+
+@partial(jax.jit, donate_argnums=(0,))
+def _write_layer(buffer, layer, index):
+    return jax.lax.dynamic_update_slice_in_dim(buffer, layer[None], index, axis=0)
+
+
+def _stream_layers(read, depth):
+    """Reuse a single destination and bound outstanding transfers to one layer."""
+    layer = read(0)
+    buffer = jnp.empty((depth, *layer.shape), dtype=layer.dtype, device=layer.device)
+    for i in range(depth):
+        if i:
+            layer = read(i)
+        buffer = _write_layer(buffer, layer, i).block_until_ready()
+        del layer
+    return buffer
+
+
 def load_model(model, offline=False):
     """Load only safetensors. Never execute downloaded Python code."""
     if model not in MODELS:
@@ -38,11 +77,19 @@ def load_model(model, offline=False):
     )
     config = json.loads((root / "config.json").read_text())
     device = jax.device_put(0).device
-    # Materialize one parameter family at a time, limiting peak memory for
-    # multi-shard checkpoints. No second full copy of the decoder is kept.
+    files = sorted(root.glob("model*.safetensors"))
+    if device.platform == "cpu":
+        available = available_host_bytes()
+        # Reserve working space for compilation, activations and the notebook.
+        required = sum(f.stat().st_size for f in files) + 2 * 1024**3
+        if available is not None and required > available:
+            raise MemoryError(
+                f"CPU checkpoint skipped. Estimated need {required / 2**30:.1f} GiB "
+                f"including 2 GiB reserve, available {available / 2**30:.1f} GiB."
+            )
     with ExitStack() as stack:
         shards = {}
-        for path in sorted(root.glob("model*.safetensors")):
+        for path in files:
             f = stack.enter_context(safe_open(str(path), framework="flax"))
             shards.update(dict.fromkeys(f.keys(), f))
 
@@ -171,7 +218,7 @@ class Decoder:
                 xs = [weights[f"model.layers.{i}.{name}.{suffix}"] for name in names]
                 return xs[0] if len(xs) == 1 else jnp.concatenate(xs, axis=0)
 
-            return jnp.stack([read(i) for i in self.layers]).block_until_ready()
+            return _stream_layers(read, len(self.layers))
 
         names = (
             "input_layernorm",
@@ -179,10 +226,11 @@ class Decoder:
             "self_attn.o_proj",
             "mlp.down_proj",
         )
-        self.weights = {name: stack([name]) for name in names}
+        # Reserve the largest contiguous allocation before smaller projections.
+        self.weights = {"gate_up": stack(["mlp.gate_proj", "mlp.up_proj"])}
+        self.weights.update({name: stack([name]) for name in names})
         qkv = ["self_attn." + p + "_proj" for p in "qkv"]
         self.weights["qkv"] = stack(qkv)
-        self.weights["gate_up"] = stack(["mlp.gate_proj", "mlp.up_proj"])
         if (
             cfg.get("model_type") == "qwen2"
             or "model.layers.0.self_attn.q_proj.bias" in weights
