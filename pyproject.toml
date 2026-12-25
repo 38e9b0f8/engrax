@@ -4,7 +4,9 @@ build-backend = "hatchling.build"
 
 [project]
 name = "engrax"
-version = "0.1.0"
+version = "0.1.0a1"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 description = "Static quantized external attention for JAX decoders"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,3 +18,13 @@ dev = ["pytest", "flax", "transformers", "safetensors", "huggingface-hub", "tabu
 
 [project.urls]
 Repository = "https://github.com/38e9b0f8/engrax"
+
+[tool.pytest.ini_options]
+cache_dir = "artifacts/pytest-cache"
+
+[tool.ruff]
+cache-dir = "artifacts/ruff-cache"
+extend-exclude = ["artifacts"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/artifacts", "/checkpoints", "/.venv"]

@@ -4,6 +4,8 @@
 
 Search a fixed external KV cache from JAX decoder attention. One bank can serve every example in a batch. The library operates between projection and output mixing. The host decoder owns tokenization, normalization, gating, MoE routing and generation.
 
+**Experimental alpha · 0.1.0a1** — CPU tests passed on macOS, Debian and Ubuntu (ARM64). Model profiles have synthetic projection coverage. Full pretrained decoders and accelerator backends still need validation. See the [validation report](validation/README.md), [release notes](.github/CHANGELOG.md) and [contributing guide](.github/CONTRIBUTING.md).
+
 ## Quickstart
 
 From this checkout with Python 3.10+ and a JAX backend for your device, run `python -m pip install -e '.[bench]'`.
@@ -18,8 +20,12 @@ values = jax.random.normal(jax.random.key(1), keys.shape)
 bank = eg.append_memories(bank, keys, values)
 q = keys[:, :, :1].repeat(4, axis=1)
 out, ids = eg.extended_gqa_attention(
-    q, keys[:, :, -16:], values[:, :, -16:], bank.layer(0),
-    top_k=8, return_indices=True,
+    q,
+    keys[:, :, -16:],
+    values[:, :, -16:],
+    bank.layer(0),
+    top_k=8,
+    return_indices=True,
 )
 assert out.shape == (1, 8, 1, 128) and ids.shape == (1, 8, 1, 8)
 ```
@@ -55,10 +61,10 @@ python -m benchmarks.hardware_profiler --export-stablehlo
 python -m benchmarks.model_matrix_eval --top-k 8
 python -m pip install -e '.[dev]'
 python -m pytest -q
-python -m build
+python -m build --outdir artifacts/dist
 ```
 
-The profiler runs batch-one decode with 8 query heads, 2 KV heads, width 128 and 128 local tokens. It prints synchronized medians and writes results_DEVICE.json. Peak memory is the cumulative allocator high-water mark when available or CPU process RSS, including setup. Effective GB/s counts logical scan bytes per retrieval second. It is not a hardware counter.
+The profiler runs batch-one decode with 8 query heads, 2 KV heads, width 128 and 128 local tokens. It prints synchronized medians and writes JSON reports under `artifacts/benchmarks/`. Compiler exports go to `artifacts/stablehlo/` and Colab bundles to `artifacts/colab/`. Peak memory is the cumulative allocator high-water mark when available or CPU process RSS, including setup. Effective GB/s counts logical scan bytes per retrieval second. It is not a hardware counter.
 
 The matrix runner uses seeded BF16 projection matrices by default. Put unpacked floating-point safetensors under checkpoints/PROFILE/ using the exact runner name. The runner tries separate HF q_proj, k_proj and v_proj weights at layer 0 (3 for Qwen) when the estimated device budget permits. For custom names add mapping.json such as `{"q":"attn.wq.weight","k":"attn.wk.weight","v":"attn.wv.weight"}` with optional q_bias, k_bias and v_bias. The loader reads selected tensors only, in [out, in] layout. Convert packed or block-quantized weights first.
 
@@ -79,3 +85,7 @@ python -m benchmarks.model_matrix_eval --format fp4
 ```
 
 The Docker script builds the package on Debian 12 and Ubuntu 24.04, then runs tests and an FP4 lowering and timing probe with networking disabled. Both images use the Docker host's Linux CPU architecture. They share a kernel. Run the same tests natively for other kernels and on accelerator hosts for device coverage.
+
+## License
+
+[Apache License 2.0](LICENSE)

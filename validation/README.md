@@ -1,6 +1,6 @@
 # Portability checks
 
-Run `./validation/docker.sh` from the repository. The build downloads dependencies and installs a wheel. Test containers run offline outside the source tree. A passing run includes a packed FP4 append and attention graph compiled from StableHLO, a tiled retrieval comparison and a small CPU benchmark. The separate GitHub Actions workflow is manually triggered for native Windows, macOS and Linux coverage.
+Run `./validation/docker.sh` from the repository. The build downloads dependencies and installs a wheel. Test containers run offline outside the source tree. A passing run includes a packed FP4 append and attention graph compiled from StableHLO, a tiled retrieval comparison and a small CPU benchmark. The separate GitHub Actions workflow runs on pushes, pull requests and manual dispatch for native Windows, macOS and Linux coverage.
 
 ## Apple M4 CPU measurements
 
