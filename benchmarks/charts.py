@@ -161,3 +161,58 @@ def quality_chart(result: dict) -> go.Figure:
         title=f"{result['model']} · {study['dataset']} · {study['count']} cases<br><sup>{result['output_device']} · {len(result['memory_layers'])} sparse layers · gate {result['gate']} · threshold {result.get('threshold', 0.25)}</sup>",
     )
     return fig
+
+
+def crossover_chart(study: dict) -> go.Figure:
+    """Overlay warm TTFT, steady-state generation and setup-amortized request cost."""
+    fig = make_subplots(
+        rows=1,
+        cols=3,
+        horizontal_spacing=0.10,
+        subplot_titles=("Warm first token", "Decode throughput", "Request · 10 reuses"),
+    )
+    rows = study["summary"]
+    for method, label, color in [
+        ("prompt", "Prompt", "#6654C6"),
+        ("cached_prefix", "Cached prefix", "#BD5218"),
+        ("external", "External", "#007970"),
+    ]:
+        subset = [r for r in rows if r["method"] == method]
+        if not subset:
+            continue
+        for col, key, unit in [
+            (1, "ttft_ms", "ms"),
+            (2, "tokens_per_second", "tok/s"),
+            (3, "amortized_ms", "ms"),
+        ]:
+            fig.add_scatter(
+                x=[r["slots"] for r in subset],
+                y=[r[key]["10"] if col == 3 else r[key] for r in subset],
+                name=label,
+                mode="lines+markers",
+                legendgroup=method,
+                showlegend=col == 1,
+                line={"color": color, "width": 2.5},
+                marker={"size": 8},
+                customdata=[r["correct"] for r in subset],
+                hovertemplate="%{x:,} tokens<br>%{y:.2f} "
+                + unit
+                + "<br>First-token accuracy %{customdata:.1%}<extra>%{fullData.name}</extra>",
+                row=1,
+                col=col,
+            )
+            fig.update_yaxes(type="log", title=unit, row=1, col=col)
+    fig.update_xaxes(
+        type="log",
+        title="Document tokens",
+        tickvals=sorted({r["slots"] for r in rows}),
+        tickformat="~s",
+    )
+    fig.update_layout(
+        template="plotly_white",
+        height=475,
+        margin={"t": 110, "b": 105},
+        legend={"orientation": "h", "y": -0.28},
+        title=f"{study.get('model', 'Decoder')} · {study['device']}<br><sup>{study['tokens']} generated tokens · {study['examples']} examples per length · missing points exceed runtime limits</sup>",
+    )
+    return fig

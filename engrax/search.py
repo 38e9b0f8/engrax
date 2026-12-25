@@ -63,7 +63,9 @@ def _scan(q: Array, layer: BankLayer, k: int, tile_size: int) -> tuple[Array, Ar
 
 
 @partial(
-    jax.jit, static_argnames=("top_k", "candidate_k", "tile_size", "restore_norms")
+    jax.jit,
+    inline=True,
+    static_argnames=("top_k", "candidate_k", "tile_size", "restore_norms"),
 )
 def retrieve_topk(
     query: Array,
