@@ -65,3 +65,17 @@ The matrix runner uses seeded BF16 projection matrices by default. Put unpacked 
 Recall measures top-k overlap with a float32 scan of BF16 projections. Citation probes replay known keys and check the top slot before and after moving all pairs by 64 slots. These controlled tests do not measure generated answer quality.
 
 JAX lowers the fixed shapes to StableHLO via XLA. Changing capacity, top-k, sequence shape or static routing options triggers specialization. CPU, GPU, TPU and other PJRT runtimes require compatible JAX installations and support for the lowered operations. Validate each backend separately.
+
+## Packed FP4 keys
+
+Use `eg.create_memory_bank(1, 2, 4096, 128, key_format="fp4")` for the same append, retrieval and attention APIs. INT8 remains the default. FP4 requires an even key width. The legacy `keys_int8` field holds packed uint8 bytes in FP4 mode. Each byte stores two signed E2M1 numbers, with the even channel in the low nibble. Blocks of 32 channels share a BF16 max-absolute scale divided by six. The last block may be short. Values stay BF16.
+
+At width 128, one key costs 72 bytes including scales, versus 130 bytes for INT8 or 256 for BF16. Combined key and value storage falls from 386 to 328 bytes per head and slot. Retrieval decodes tiles to FP32 using JAX operations. The 8 MiB tile target bounds decoded key data, excluding compiler temporaries and scores. This portable layout makes no assumption about native FP4 instructions or vendor checkpoint formats. Check recall and latency before enabling it.
+
+```sh
+python -m benchmarks.hardware_profiler --format fp4 --export-stablehlo
+python -m benchmarks.model_matrix_eval --format fp4
+./validation/docker.sh
+```
+
+The Docker script builds the package on Debian 12 and Ubuntu 24.04, then runs tests and an FP4 lowering and timing probe with networking disabled. Both images use the Docker host's Linux CPU architecture. They share a kernel. Run the same tests natively for other kernels and on accelerator hosts for device coverage.

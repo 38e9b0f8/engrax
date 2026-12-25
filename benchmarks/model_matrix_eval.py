@@ -64,7 +64,7 @@ def projections(
     return weights, "synthetic" if not path.exists() else "synthetic (budget)"
 
 
-def evaluate(name: str, root: Path, k: int = 8) -> dict:
+def evaluate(name: str, root: Path, k: int = 8, key_format: str = "int8") -> dict:
     """Compare quantized neighbors to BF16 and move a known key to a new slot."""
     m = get_model_adapter(name)
     layer = 3 if m.family == "qwen-4" else 0
@@ -79,7 +79,7 @@ def evaluate(name: str, root: Path, k: int = 8) -> dict:
 
     keys, values = project("k", m.kv_heads), project("v", m.kv_heads)
     q = project("q", m.num_heads)[:, :, :16]
-    empty = create_memory_bank(1, m.kv_heads, 256, m.head_dim)
+    empty = create_memory_bank(1, m.kv_heads, 256, m.head_dim, key_format=key_format)
     bank = append_memories(empty, keys, values).layer(0)
     groups = m.num_heads // m.kv_heads
     exact = jnp.einsum(
@@ -110,6 +110,7 @@ def evaluate(name: str, root: Path, k: int = 8) -> dict:
     ).layer(0)
     return {
         "model": name,
+        "key_format": key_format,
         "weights": source,
         "k": k,
         "recall": float(recall),
@@ -118,10 +119,17 @@ def evaluate(name: str, root: Path, k: int = 8) -> dict:
     }
 
 
-def run(models: list[str], root: Path = Path("checkpoints"), k: int = 8) -> list[dict]:
-    rows = [evaluate(name, root, k) for name in models]
+def run(
+    models: list[str],
+    root: Path = Path("checkpoints"),
+    k: int = 8,
+    key_format: str = "int8",
+) -> list[dict]:
+    rows = [evaluate(name, root, k, key_format) for name in models]
     print(tabulate(rows, headers="keys", tablefmt="github"))
-    Path("results_models.json").write_text(json.dumps(rows, indent=2))
+    Path(
+        "results_models.json" if key_format == "int8" else "results_models_fp4.json"
+    ).write_text(json.dumps(rows, indent=2))
     return rows
 
 
@@ -130,5 +138,6 @@ if __name__ == "__main__":
     parser.add_argument("--models", nargs="+", default=MODELS)
     parser.add_argument("--checkpoints", type=Path, default=Path("checkpoints"))
     parser.add_argument("--top-k", type=int, default=8)
+    parser.add_argument("--format", choices=["int8", "fp4"], default="int8")
     args = parser.parse_args()
-    run(args.models, args.checkpoints, args.top_k)
+    run(args.models, args.checkpoints, args.top_k, args.format)

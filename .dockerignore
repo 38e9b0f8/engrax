@@ -1,0 +1,7 @@
+*
+!engrax/
+!benchmarks/
+!tests/
+!pyproject.toml
+!README.md
+**/__pycache__/
