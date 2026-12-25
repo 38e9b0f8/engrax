@@ -40,7 +40,7 @@ def projections(
         "k": model.kv_heads * model.head_dim,
         "v": model.kv_heads * model.head_dim,
     }
-    stats = jax.devices()[0].memory_stats() or {}
+    stats = jax.device_put(0).device.memory_stats() or {}
     free = stats.get("bytes_limit", 1 << 40) - stats.get("bytes_in_use", 0)
     if path.exists() and free > 12 * sum(sizes.values()) * model.hidden_size:
         manifest = path / "mapping.json"
