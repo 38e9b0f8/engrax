@@ -1,0 +1,133 @@
+"""Run with python -m benchmarks.hardware_profiler."""
+
+import argparse
+import json
+import platform
+import re
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import jax
+from jax import random
+from tabulate import tabulate
+
+from engrax import (
+    append_memories,
+    create_memory_bank,
+    extended_gqa_attention,
+    retrieve_topk,
+)
+
+
+def latency(fn, args: tuple, repeats: int) -> float:
+    """Median synchronized dispatch time in milliseconds."""
+    for _ in range(3):
+        jax.block_until_ready(fn(*args))
+    samples = []
+    for _ in range(repeats):
+        start = time.perf_counter()
+        jax.block_until_ready(fn(*args))
+        samples.append((time.perf_counter() - start) * 1000)
+    return statistics.median(samples)
+
+
+def profile(capacities: list[int], ks: list[int], repeats: int, export: bool) -> Path:
+    device = jax.devices()[0]
+    name = device.device_kind
+    if device.platform == "cpu":
+        name += f" {platform.machine()}"
+    if sys.platform == "darwin" and device.platform == "cpu":
+        name = (
+            subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                text=True,
+                check=False,
+                capture_output=True,
+            ).stdout.strip()
+            or name
+        )
+    elif device.platform == "cpu" and Path("/proc/cpuinfo").exists():
+        match = re.search(r"model name\s*:\s*(.+)", Path("/proc/cpuinfo").read_text())
+        if match:
+            name = match.group(1)
+    print(device.platform, name)
+    rows = []
+    q = random.normal(random.key(1), (1, 8, 1, 128))
+    local = random.normal(random.key(2), (1, 2, 128, 128))
+    for capacity in capacities:
+        x = random.normal(random.key(0), (1, 2, capacity, 128))
+        layer = append_memories(create_memory_bank(1, 2, capacity, 128), x, x).layer(0)
+        jax.block_until_ready(layer)
+        del x
+        scan = (
+            layer.keys_int8.nbytes + layer.key_scales.nbytes + layer.valid_mask.nbytes
+        )
+        for k in ks:
+            args = (q, local, local, layer, k)
+            search = latency(retrieve_topk, (q, layer, k), repeats)
+            step = latency(extended_gqa_attention, args, repeats)
+            if export:
+                ir = extended_gqa_attention.lower(*args).compiler_ir(
+                    dialect="stablehlo"
+                )
+                Path(f"attention_{capacity}_{k}.mlir").write_text(str(ir))
+            peak = (device.memory_stats() or {}).get("peak_bytes_in_use")
+            metric = "allocator"
+            if device.platform == "cpu" and sys.platform in ("darwin", "linux"):
+                import resource
+
+                peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (
+                    1 if sys.platform == "darwin" else 1024
+                )
+                metric = "process RSS"
+            rows.append(
+                {
+                    "peak_source": metric,
+                    "capacity": capacity,
+                    "k": k,
+                    "retrieval_ms": search,
+                    "attention_ms": step,
+                    "peak_MB": peak / 1e6 if peak else None,
+                    "bank_MB": (scan + layer.values.nbytes) / 1e6,
+                    "effective_GBs": scan / search / 1e6,
+                    "key_ratio": 2
+                    * layer.keys_int8.size
+                    / (scan - layer.valid_mask.nbytes),
+                    "kv_ratio": 2 * layer.values.nbytes / (scan + layer.values.nbytes),
+                }
+            )
+        del layer
+    print(
+        tabulate(
+            rows, headers="keys", tablefmt="github", floatfmt=".3f", missingval="n/a"
+        )
+    )
+    path = Path("results_" + re.sub(r"\W+", "_", name) + ".json")
+    path.write_text(
+        json.dumps(
+            {
+                "device": name,
+                "platform": device.platform,
+                "jax": jax.__version__,
+                "repeats": repeats,
+                "rows": rows,
+            },
+            indent=2,
+        )
+    )
+    return path
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "--capacities", nargs="+", type=int, default=[4096, 16384, 65536, 262144]
+    )
+    p.add_argument("--ks", nargs="+", type=int, default=[16, 32, 64])
+    p.add_argument("--repeats", type=int, default=10)
+    p.add_argument("--export-stablehlo", action="store_true")
+    a = p.parse_args()
+    profile(a.capacities, a.ks, a.repeats, a.export_stablehlo)

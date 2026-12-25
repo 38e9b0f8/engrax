@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "engrax"
+version = "0.1.0"
+description = "Static quantized external attention for JAX decoders"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["jax>=0.4.36", "jaxlib>=0.4.36", "chex", "einops"]
+
+[project.optional-dependencies]
+bench = ["tabulate", "safetensors", "huggingface-hub"]
+dev = ["pytest", "flax", "transformers", "safetensors", "huggingface-hub", "tabulate", "ruff", "build"]
+
+[project.urls]
+Repository = "https://github.com/38e9b0f8/engrax"
