@@ -34,7 +34,13 @@ def latency(fn, args: tuple, repeats: int) -> float:
     return statistics.median(samples)
 
 
-def profile(capacities: list[int], ks: list[int], repeats: int, export: bool) -> Path:
+def profile(
+    capacities: list[int],
+    ks: list[int],
+    repeats: int,
+    export: bool,
+    key_format: str = "int8",
+) -> Path:
     device = jax.devices()[0]
     name = device.device_kind
     if device.platform == "cpu":
@@ -54,12 +60,15 @@ def profile(capacities: list[int], ks: list[int], repeats: int, export: bool) ->
         if match:
             name = match.group(1)
     print(device.platform, name)
+    suffix = "" if key_format == "int8" else "_" + key_format
     rows = []
     q = random.normal(random.key(1), (1, 8, 1, 128))
     local = random.normal(random.key(2), (1, 2, 128, 128))
     for capacity in capacities:
         x = random.normal(random.key(0), (1, 2, capacity, 128))
-        layer = append_memories(create_memory_bank(1, 2, capacity, 128), x, x).layer(0)
+        layer = append_memories(
+            create_memory_bank(1, 2, capacity, 128, key_format=key_format), x, x
+        ).layer(0)
         jax.block_until_ready(layer)
         del x
         scan = (
@@ -73,7 +82,7 @@ def profile(capacities: list[int], ks: list[int], repeats: int, export: bool) ->
                 ir = extended_gqa_attention.lower(*args).compiler_ir(
                     dialect="stablehlo"
                 )
-                Path(f"attention_{capacity}_{k}.mlir").write_text(str(ir))
+                Path(f"attention{suffix}_{capacity}_{k}.mlir").write_text(str(ir))
             peak = (device.memory_stats() or {}).get("peak_bytes_in_use")
             metric = "allocator"
             if device.platform == "cpu" and sys.platform in ("darwin", "linux"):
@@ -94,7 +103,7 @@ def profile(capacities: list[int], ks: list[int], repeats: int, export: bool) ->
                     "bank_MB": (scan + layer.values.nbytes) / 1e6,
                     "effective_GBs": scan / search / 1e6,
                     "key_ratio": 2
-                    * layer.keys_int8.size
+                    * layer.values.size
                     / (scan - layer.valid_mask.nbytes),
                     "kv_ratio": 2 * layer.values.nbytes / (scan + layer.values.nbytes),
                 }
@@ -105,11 +114,12 @@ def profile(capacities: list[int], ks: list[int], repeats: int, export: bool) ->
             rows, headers="keys", tablefmt="github", floatfmt=".3f", missingval="n/a"
         )
     )
-    path = Path("results_" + re.sub(r"\W+", "_", name) + ".json")
+    path = Path("results_" + re.sub(r"\W+", "_", name) + suffix + ".json")
     path.write_text(
         json.dumps(
             {
                 "device": name,
+                "key_format": key_format,
                 "platform": device.platform,
                 "jax": jax.__version__,
                 "repeats": repeats,
@@ -129,5 +139,6 @@ if __name__ == "__main__":
     p.add_argument("--ks", nargs="+", type=int, default=[16, 32, 64])
     p.add_argument("--repeats", type=int, default=10)
     p.add_argument("--export-stablehlo", action="store_true")
+    p.add_argument("--format", choices=["int8", "fp4"], default="int8")
     a = p.parse_args()
-    profile(a.capacities, a.ks, a.repeats, a.export_stablehlo)
+    profile(a.capacities, a.ks, a.repeats, a.export_stablehlo, a.format)

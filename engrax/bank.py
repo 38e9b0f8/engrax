@@ -7,6 +7,8 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from . import fp4
+
 
 class BankLayer(NamedTuple):
     keys_int8: Array
@@ -44,15 +46,25 @@ def create_memory_bank(
     head_dim: int,
     *,
     value_dim: int | None = None,
+    key_format: str = "int8",
 ) -> MemoryBank:
     """Allocate empty storage. Expanded MLA can use a separate value width."""
     shape = (num_layers, num_kv_heads, max_capacity)
     width = head_dim if value_dim is None else value_dim
     if min(*shape, head_dim, width) < 1:
         raise ValueError("bank dimensions must be positive")
+    if key_format not in ("int8", "fp4"):
+        raise ValueError("key_format must be int8 or fp4")
+    packed = key_format == "fp4"
+    if packed and head_dim % 2:
+        raise ValueError("FP4 requires an even key width")
+    groups = (head_dim + fp4.BLOCK - 1) // fp4.BLOCK if packed else 1
     return MemoryBank(
-        keys_int8=jnp.zeros((*shape, head_dim), jnp.int8),
-        key_scales=jnp.zeros((*shape, 1), jnp.bfloat16),
+        keys_int8=jnp.zeros(
+            (*shape, head_dim // 2 if packed else head_dim),
+            jnp.uint8 if packed else jnp.int8,
+        ),
+        key_scales=jnp.zeros((*shape, groups), jnp.bfloat16),
         values=jnp.zeros((*shape, width), jnp.bfloat16),
         valid_mask=jnp.zeros(max_capacity, bool),
         write_ptr=jnp.int32(0),
@@ -76,15 +88,22 @@ def append_memories(
     if new_keys.ndim != 4:
         raise ValueError("keys must have rank four")
     n = new_keys.shape[2]
-    for x, target in ((new_keys, bank.keys_int8), (new_values, bank.values)):
-        if x.shape != (*target.shape[:2], n, target.shape[-1]):
+    packed = bank.keys_int8.dtype == jnp.uint8
+    width = bank.keys_int8.shape[-1] * (2 if packed else 1)
+    for x, d in ((new_keys, width), (new_values, bank.values.shape[-1])):
+        if x.shape != (*bank.values.shape[:2], n, d):
             raise ValueError("append dimensions disagree with bank")
+    if not n:
+        return bank
     capacity = bank.valid_mask.size
     start = max(0, n - capacity)
     slots = (bank.write_ptr + jnp.arange(start, n, dtype=jnp.int32)) % capacity
     keys = normalize(new_keys[:, :, start:])
-    scale = jnp.max(jnp.abs(keys), -1, keepdims=True) / 127
-    codes = jnp.rint(keys / jnp.where(scale > 0, scale, 1)).astype(jnp.int8)
+    if packed:
+        codes, scale = fp4.pack(keys)
+    else:
+        scale = jnp.max(jnp.abs(keys), -1, keepdims=True) / 127
+        codes = jnp.rint(keys / jnp.where(scale > 0, scale, 1)).astype(jnp.int8)
 
     def write(dest: Array, src: Array) -> Array:
         return dest.at[:, :, slots, :].set(src.astype(dest.dtype), unique_indices=True)

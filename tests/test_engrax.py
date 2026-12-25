@@ -180,3 +180,59 @@ def test_checkpoint_probe(tmp_path):
     assert result["weights"] == "checkpoint"
     assert result["recall"] > 0.94
     assert result["citation"] == result["counterfactual"] == 1
+
+
+def test_fp4_layout():
+    from engrax.fp4 import pack, unpack
+
+    x = jnp.array([[0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.5, -6.0]])
+    codes, scales = pack(x)
+    np.testing.assert_array_equal(codes, [[0x10, 0x32, 0x54, 0x76, 0xF9]])
+    np.testing.assert_array_equal(unpack(codes, scales), x)
+    ties = jnp.array([[0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0]])
+    np.testing.assert_array_equal(unpack(*pack(ties)), [[0, 1, 1, 2, 2, 4, 4, 6]])
+    with pytest.raises(ValueError, match="even"):
+        create_memory_bank(1, 1, 3, 7, key_format="fp4")
+
+
+def test_fp4_tiled_search():
+    from engrax.fp4 import unpack
+
+    x = jax.random.normal(jax.random.key(23), (1, 2, 16423, 66))
+    bank = create_memory_bank(1, 2, 16419, 66, key_format="fp4")
+    bank = append_memories(bank, x, x)
+    assert bank.keys_int8.shape == (1, 2, 16419, 33)
+    assert bank.key_scales.shape[-1] == 3 and bank.write_ptr == 4
+    layer = bank.layer(0)
+    q = jnp.repeat(x[:, :, -6:], 2, axis=1)
+    r = retrieve_topk(q, layer, 8, -2.0)
+    decoded = unpack(layer.keys_int8, layer.key_scales)
+    scores = jnp.einsum(
+        "bhtd,hnd->bhtn",
+        normalize(q),
+        jnp.repeat(decoded, 2, axis=0),
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    np.testing.assert_allclose(r.scores, jax.lax.top_k(scores, 8)[0], atol=1e-5)
+    assert (r.indices[..., 0] == jnp.array([16417, 16418, 0, 1, 2, 3])).all()
+    assert (r.values[..., 0, :] == q.astype(jnp.bfloat16)).all()
+    assert (
+        float(jnp.mean((r.keys[..., 0, :].astype(float) - normalize(q)) ** 2)) < 0.0003
+    )
+
+
+def test_fp4_compiled_attention():
+    b = create_memory_bank(1, 1, 16, 64, key_format="fp4")
+    x = jnp.ones((1, 1, 1, 64))
+
+    def step(bank, q):
+        bank = append_memories(bank, q, q)
+        return extended_gqa_attention(q, q, q, bank.layer(0), 3, return_indices=True)
+
+    lowered = jax.jit(step).lower(b, x)
+    assert "tensor<?" not in str(lowered.compiler_ir(dialect="stablehlo"))
+    y, ids = lowered.compile()(b, x)
+    assert (y == 1).all() and (ids[..., 1:] == -1).all()
+    zeros = jnp.zeros_like(x)
+    r = retrieve_topk(x, append_memories(b, zeros, zeros).layer(0), 2)
+    assert (r.indices == -1).all() and (r.keys == 0).all()
