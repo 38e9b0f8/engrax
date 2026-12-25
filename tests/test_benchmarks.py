@@ -189,3 +189,19 @@ def test_trace_requires_device_events(tmp_path):
         "events": 2,
         "covered_ms": 0.8,
     }
+
+
+def test_checkpoint_streaming_and_host_limit(tmp_path):
+    import jax.numpy as jnp
+    import numpy as np
+
+    from benchmarks.decoder import _stream_layers, available_host_bytes
+
+    expected = jnp.arange(120, dtype=jnp.bfloat16).reshape(5, 6, 4)
+    np.testing.assert_array_equal(_stream_layers(lambda i: expected[i], 5), expected)
+    (tmp_path / "meminfo").write_text("MemAvailable: 1024 kB\n")
+    (tmp_path / "memory.max").write_text("800000")
+    (tmp_path / "memory.current").write_text("300000")
+    assert available_host_bytes(tmp_path, tmp_path) == 500000
+    (tmp_path / "memory.max").write_text("max")
+    assert available_host_bytes(tmp_path, tmp_path) == 1024**2
